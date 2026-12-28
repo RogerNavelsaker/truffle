@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use rhizome::{
-    index::SourceRecord,
+    index::{Source, SourceRecord},
+    lock::{FileLock, LockMode},
     output::{Envelope, ExitCode, OutputMode},
     ui,
 };
@@ -11,10 +12,12 @@ use std::{
     fs,
     io::{self, IsTerminal},
     path::{Path, PathBuf},
+    time::Duration,
 };
 use turso::{Builder, Database};
 
 const DEFAULT_K: usize = 60;
+const SCHEMA_VERSION: u32 = 1;
 
 fn lexical_score(query: &str, content: &str) -> f64 {
     let content = content.to_lowercase();
@@ -97,8 +100,17 @@ fn rrf_fuse(lexical: &[String], semantic: &[String], k: usize) -> HashMap<String
     scores
 }
 
+fn store_root() -> PathBuf {
+    let current = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    rhizome::find_store_root(&current, ".truffle").unwrap_or(current)
+}
+
+fn store_path(name: &str) -> PathBuf {
+    store_root().join(".truffle").join(name)
+}
+
 fn db_path() -> PathBuf {
-    PathBuf::from(".truffle/index.db")
+    store_path("index.db")
 }
 
 async fn open_db() -> Result<Database> {
@@ -112,10 +124,12 @@ async fn open_db() -> Result<Database> {
 }
 
 async fn initialize() -> Result<serde_json::Value> {
-    fs::create_dir_all(".truffle")?;
-    let ignore = Path::new(".gitignore");
+    let root = std::env::current_dir()?;
+    let store = root.join(".truffle");
+    fs::create_dir_all(&store)?;
+    let ignore = root.join(".gitignore");
     let entry = ".truffle/index.db*";
-    let prior = fs::read_to_string(ignore).unwrap_or_default();
+    let prior = fs::read_to_string(&ignore).unwrap_or_default();
     if !prior.lines().any(|line| line.trim() == entry) {
         let separator = if prior.is_empty() || prior.ends_with('\n') {
             ""
@@ -124,12 +138,22 @@ async fn initialize() -> Result<serde_json::Value> {
         };
         fs::write(ignore, format!("{prior}{separator}{entry}\n"))?;
     }
-    let db = Builder::new_local(db_path().to_string_lossy().as_ref())
-        .build()
-        .await?;
-    let conn = db.connect()?;
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, content TEXT NOT NULL, source TEXT NOT NULL);").await?;
-    Ok(serde_json::json!({"initialized": true, "database": db_path()}))
+    let _write_lock = FileLock::acquire(
+        store.join("write.lock"),
+        LockMode::Exclusive,
+        Duration::from_secs(30),
+    )?;
+    let records_path = store_path("records.jsonl");
+    if !records_path.exists() {
+        rhizome::jsonl::atomic_write_jsonl(&records_path, &[] as &[SourceRecord])?;
+    }
+    let (_, rebuilt) = rhizome::index::rebuild_if_changed_with_schema_version(
+        db_path(),
+        &[Source { path: records_path }],
+        SCHEMA_VERSION,
+    )
+    .await?;
+    Ok(serde_json::json!({"initialized": true, "rebuilt": rebuilt, "database": db_path()}))
 }
 
 fn read_documents(path: &Path) -> Result<Vec<Document>> {
@@ -188,51 +212,69 @@ async fn index(paths: &[PathBuf]) -> Result<serde_json::Value> {
     if paths.is_empty() {
         bail!("index requires at least one path");
     }
-    let db = open_db().await?;
-    let conn = db.connect()?;
+    let _lock = FileLock::acquire(
+        store_path("write.lock"),
+        LockMode::Exclusive,
+        Duration::from_secs(30),
+    )?;
+    let cold_path = store_path("documents.jsonl");
+    let mut existing = if cold_path.exists() {
+        fs::read_to_string(&cold_path)?
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Document>(line).ok())
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let mut total = 0;
     for path in paths {
         let docs = read_documents(path).with_context(|| format!("reading {}", path.display()))?;
         let source = path.to_string_lossy().to_string();
-        let records = docs
-            .iter()
-            .map(|d| SourceRecord {
-                id: d.id.clone(),
-                content: d.content.clone(),
-            })
-            .collect::<Vec<_>>();
-        let cold_path = Path::new(".truffle/sources.jsonl");
-        let mut existing = if cold_path.exists() {
-            fs::read_to_string(cold_path)?
-                .lines()
-                .filter_map(|line| serde_json::from_str::<Document>(line).ok())
-                .filter(|d| d.source != source)
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        existing.extend(docs.iter().cloned());
-        rhizome::jsonl::atomic_write_jsonl(cold_path, &existing)?;
-        let _ = records;
-        conn.execute("DELETE FROM documents WHERE source = ?", [source.as_str()])
-            .await?;
-        for doc in docs {
-            conn.execute(
-                "INSERT OR REPLACE INTO documents (id,content,source) VALUES (?,?,?)",
-                [doc.id.as_str(), doc.content.as_str(), doc.source.as_str()],
-            )
-            .await?;
-            total += 1;
-        }
+        existing.retain(|doc| doc.source != source);
+        total += docs.len();
+        existing.extend(docs);
     }
-    Ok(serde_json::json!({"indexed": total, "sources": paths.len()}))
+    rhizome::jsonl::atomic_write_jsonl(&cold_path, &existing)?;
+    let records = existing
+        .iter()
+        .map(|document| SourceRecord {
+            id: document.id.clone(),
+            content: document.content.clone(),
+        })
+        .collect::<Vec<_>>();
+    let records_path = store_path("records.jsonl");
+    let records_unchanged = if records_path.exists() {
+        let mut reader = rhizome::jsonl::open_jsonl(&records_path)?;
+        let mut prior = Vec::new();
+        while let Some(record) = reader.read_next::<SourceRecord>()? {
+            prior.push(record);
+        }
+        prior.len() == records.len()
+            && prior
+                .iter()
+                .zip(&records)
+                .all(|(a, b)| a.id == b.id && a.content == b.content)
+    } else {
+        false
+    };
+    if !records_unchanged {
+        rhizome::jsonl::atomic_write_jsonl(&records_path, &records)?;
+    }
+    drop(_lock);
+    let (_, rebuilt) = rhizome::index::rebuild_if_changed_with_schema_version(
+        db_path(),
+        &[Source { path: records_path }],
+        SCHEMA_VERSION,
+    )
+    .await?;
+    Ok(serde_json::json!({"indexed": total, "sources": paths.len(), "rebuilt": rebuilt}))
 }
 
 async fn search(query: &str, mode: Mode, k: usize, limit: usize) -> Result<Vec<Hit>> {
     let db = open_db().await?;
     let conn = db.connect()?;
     let mut rows = conn
-        .query("SELECT id,content,source FROM documents", ())
+        .query("SELECT id,content,source FROM records", ())
         .await?;
     let mut documents = Vec::new();
     while let Some(row) = rows.next().await? {
@@ -252,81 +294,127 @@ async fn search(query: &str, mode: Mode, k: usize, limit: usize) -> Result<Vec<H
     lexical.sort_by(|(a, score_a), (b, score_b)| {
         score_b.total_cmp(score_a).then_with(|| a.id.cmp(&b.id))
     });
-    let lexical = lexical.into_iter().map(|(doc, _)| doc).collect::<Vec<_>>();
-    let semantic = read_semantic_ids(query).unwrap_or_default();
-    let semantic_available = !semantic.is_empty();
-    let scores = rrf_fuse(
-        &lexical.iter().map(|doc| doc.id.clone()).collect::<Vec<_>>(),
-        &semantic,
-        k,
-    );
-    let mut hits = Vec::new();
-    for (rank, document) in lexical.into_iter().enumerate() {
-        let l = rank + 1;
-        let score = if mode == Mode::Lexical || !semantic_available {
-            1.0 / l as f64
-        } else {
-            scores.get(&document.id).copied().unwrap_or(0.0)
-        };
-        hits.push(Hit {
-            id: document.id,
-            content: document.content,
-            score,
-        });
+    let lexical_ids = lexical
+        .iter()
+        .map(|(doc, _)| doc.id.clone())
+        .collect::<Vec<_>>();
+    let semantic_documents = read_semantic_documents(query).unwrap_or_default();
+    let semantic_ids = semantic_documents
+        .iter()
+        .map(|doc| doc.id.clone())
+        .collect::<Vec<_>>();
+    let semantic_available = !semantic_ids.is_empty();
+    let scores = rrf_fuse(&lexical_ids, &semantic_ids, k);
+    let mut candidates = HashMap::<String, Document>::new();
+    for doc in documents {
+        candidates.insert(doc.id.clone(), doc);
     }
-    // No embedding provider or vector assets are configured yet; lexical results remain available.
+    for doc in semantic_documents {
+        candidates.entry(doc.id.clone()).or_insert(doc);
+    }
+    let ids = match mode {
+        Mode::Lexical => lexical_ids.clone(),
+        Mode::Semantic if semantic_available => semantic_ids.clone(),
+        Mode::Semantic | Mode::Hybrid => {
+            let mut ids = lexical_ids.clone();
+            if mode == Mode::Hybrid {
+                for id in semantic_ids {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            ids
+        }
+    };
+    let mut hits = ids
+        .into_iter()
+        .filter_map(|id| {
+            let document = candidates.get(&id)?;
+            let score = if mode == Mode::Lexical || !semantic_available {
+                1.0 / (lexical.iter().position(|(doc, _)| doc.id == id)? + 1) as f64
+            } else {
+                scores.get(&id).copied().unwrap_or(0.0)
+            };
+            Some(Hit {
+                id: document.id.clone(),
+                content: document.content.clone(),
+                score,
+            })
+        })
+        .collect::<Vec<_>>();
+    sort_hits_by_score(&mut hits);
     hits.truncate(limit);
     Ok(hits)
 }
 
-fn read_semantic_ids(query: &str) -> Result<Vec<String>> {
-    let path = Path::new(".truffle/embeddings.jsonl");
+fn sort_hits_by_score(hits: &mut [Hit]) {
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+}
+
+fn read_semantic_documents(query: &str) -> Result<Vec<Document>> {
+    let path = store_path("embeddings.jsonl");
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let mut reader = rhizome::jsonl::open_jsonl(path)?;
+    let mut reader = rhizome::jsonl::open_jsonl(&path)?;
+    let query_terms = query
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
     let mut scored = Vec::new();
     while let Some(value) = reader.read_next::<serde_json::Value>()? {
         let Some(id) = value.get("id").and_then(|v| v.as_str()) else {
             continue;
         };
-        let Some(text) = value
+        let Some(content) = value
             .get("content")
             .or_else(|| value.get("text"))
             .and_then(|v| v.as_str())
         else {
             continue;
         };
-        let query_terms = query
-            .to_lowercase()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let text = text.to_lowercase();
+        let text = content.to_lowercase();
         let score = query_terms
             .iter()
             .filter(|term| text.contains(term.as_str()))
             .count();
         if score > 0 {
-            scored.push((id.to_owned(), score));
+            scored.push((
+                Document {
+                    id: id.to_owned(),
+                    content: content.to_owned(),
+                    source: String::new(),
+                },
+                score,
+            ));
         }
     }
-    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    Ok(scored.into_iter().map(|(id, _)| id).collect())
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+    Ok(scored.into_iter().map(|(document, _)| document).collect())
 }
 
 async fn get(id: &str) -> Result<Option<Document>> {
     let db = open_db().await?;
     let conn = db.connect()?;
     let mut rows = conn
-        .query("SELECT id,content,source FROM documents WHERE id = ?", [id])
+        .query("SELECT id,content,source FROM records WHERE id = ?", [id])
         .await?;
     match rows.next().await? {
-        Some(row) => Ok(Some(Document {
-            id: row.get(0)?,
-            content: row.get(1)?,
-            source: row.get(2)?,
-        })),
+        Some(row) => {
+            let records = fs::read_to_string(store_path("documents.jsonl"))?;
+            let source = records
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Document>(line).ok())
+                .find(|doc| doc.id == id)
+                .map_or_else(String::new, |doc| doc.source);
+            Ok(Some(Document {
+                id: row.get(0)?,
+                content: row.get(1)?,
+                source,
+            }))
+        }
         None => Ok(None),
     }
 }
@@ -334,7 +422,7 @@ async fn get(id: &str) -> Result<Option<Document>> {
 async fn status() -> Result<serde_json::Value> {
     let db = open_db().await?;
     let conn = db.connect()?;
-    let mut rows = conn.query("SELECT count(*) FROM documents", ()).await?;
+    let mut rows = conn.query("SELECT count(*) FROM records", ()).await?;
     let row = rows.next().await?.context("count query returned no row")?;
     let count: i64 = row.get(0)?;
     Ok(serde_json::json!({"initialized": true, "documents": count, "database": db_path()}))
@@ -358,7 +446,17 @@ fn emit(mode: OutputMode, data: serde_json::Value) -> Result<()> {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(code) => std::process::ExitCode::from(code),
+        Err(error) => {
+            eprintln!("{error:#}");
+            std::process::ExitCode::from(ExitCode::General as u8)
+        }
+    }
+}
+
+async fn run() -> Result<u8> {
     let cli = Cli::parse();
     let mode = if cli.robot {
         OutputMode::Robot
@@ -385,13 +483,24 @@ async fn main() -> Result<()> {
         Command::Get { id } => match get(&id).await? {
             Some(doc) => serde_json::to_value(doc)?,
             None => {
-                let _ = ExitCode::NotFound;
-                bail!("document not found: {id}");
+                let message = format!("document not found: {id}");
+                match mode {
+                    OutputMode::Json | OutputMode::Robot | OutputMode::Toon => {
+                        println!(
+                            "{}",
+                            Envelope::<serde_json::Value>::failure("not_found", &message)
+                                .serialize(mode)?
+                        );
+                    }
+                    OutputMode::Human => eprintln!("{message}"),
+                }
+                return Ok(ExitCode::NotFound as u8);
             }
         },
         Command::Status => status().await?,
     };
-    emit(mode, result)
+    emit(mode, result)?;
+    Ok(ExitCode::Success as u8)
 }
 
 #[cfg(test)]
@@ -404,6 +513,28 @@ mod tests {
         assert_eq!(scores["b"], 1.0 / 12.0 + 1.0 / 11.0);
         let default = rrf_fuse(&["b".into()], &["b".into()], DEFAULT_K);
         assert_eq!(default["b"], 2.0 / 61.0);
+    }
+
+    #[test]
+    fn hybrid_hits_sort_by_rrf_score_descending() {
+        let scores = rrf_fuse(
+            &["lexical-top".into(), "lexical-second".into()],
+            &["semantic-top".into(), "lexical-second".into()],
+            1,
+        );
+        let mut hits = ["lexical-top", "lexical-second", "semantic-top"]
+            .into_iter()
+            .map(|id| Hit {
+                id: id.into(),
+                content: String::new(),
+                score: scores[id],
+            })
+            .collect::<Vec<_>>();
+        sort_hits_by_score(&mut hits);
+        assert_eq!(
+            hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
+            ["lexical-second", "lexical-top", "semantic-top"]
+        );
     }
 
     #[test]
