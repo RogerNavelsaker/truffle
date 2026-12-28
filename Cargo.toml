@@ -11,7 +11,8 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-rhizome = { git = "https://github.com/RogerNavelsaker/rhizome.git", rev = "898e567b20882ad1783d7c6dbd80e652a0781d13" }
+fastembed = { version = "5.8", optional = true }
+rhizome = { git = "https://github.com/RogerNavelsaker/rhizome.git", rev = "32e1fa75cbf0e49889799c15f666fc8dcea8d025" }
 turso = "=0.9.0-pre.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -19,3 +20,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+[features]
+default = []
+fastembed = ["dep:fastembed"]

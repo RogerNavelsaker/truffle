@@ -158,7 +158,30 @@ fn text_vector_sized(text: &str, dimensions: usize) -> Vec<f32> {
 
 fn store_root() -> PathBuf {
     let current = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    rhizome::find_store_root(&current, ".truffle").unwrap_or(current)
+    rhizome::StoreRef::discover(&current, "truffle", ".truffle").map_or(current, |store| store.root)
+}
+
+fn suite_documents() -> Vec<Document> {
+    let current = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    rhizome::StoreRef::discover_all(current)
+        .into_iter()
+        .filter(|store| store.name != "truffle")
+        .flat_map(|store| {
+            let path = store.root.join(&store.marker).join("records.jsonl");
+            let Ok(mut reader) = rhizome::jsonl::open_jsonl(path) else {
+                return Vec::new();
+            };
+            let mut docs = Vec::new();
+            while let Ok(Some(record)) = reader.read_next::<SourceRecord>() {
+                docs.push(Document {
+                    id: record.id,
+                    content: record.content,
+                    source: store.name.clone(),
+                });
+            }
+            docs
+        })
+        .collect()
 }
 
 fn store_path(name: &str) -> PathBuf {
@@ -177,6 +200,34 @@ async fn open_db() -> Result<Database> {
     Ok(Builder::new_local(path.to_string_lossy().as_ref())
         .build()
         .await?)
+}
+
+async fn remove_corrupt_database(path: &Path) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let healthy = async {
+        let db = Builder::new_local(path.to_string_lossy().as_ref())
+            .build()
+            .await?;
+        let conn = db.connect()?;
+        conn.query("PRAGMA quick_check", ()).await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await
+    .is_ok();
+    if healthy {
+        return Ok(false);
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let mut candidate = path.as_os_str().to_owned();
+        candidate.push(suffix);
+        let candidate = PathBuf::from(candidate);
+        if candidate.exists() {
+            fs::remove_file(candidate)?;
+        }
+    }
+    Ok(true)
 }
 
 async fn initialize() -> Result<serde_json::Value> {
@@ -203,6 +254,7 @@ async fn initialize() -> Result<serde_json::Value> {
     if !records_path.exists() {
         rhizome::jsonl::atomic_write_jsonl(&records_path, &[] as &[SourceRecord])?;
     }
+    let _ = remove_corrupt_database(&db_path()).await?;
     let (_, rebuilt) = rhizome::index::rebuild_if_changed_with_schema_version(
         db_path(),
         &[Source { path: records_path }],
@@ -318,12 +370,15 @@ async fn index(paths: &[PathBuf]) -> Result<serde_json::Value> {
         rhizome::jsonl::atomic_write_jsonl(&records_path, &records)?;
     }
     drop(_lock);
+    let _ = remove_corrupt_database(&db_path()).await?;
     let (_, rebuilt) = rhizome::index::rebuild_if_changed_with_schema_version(
         db_path(),
         &[Source { path: records_path }],
         SCHEMA_VERSION,
     )
     .await?;
+    #[cfg(feature = "fastembed")]
+    let _ = write_learned_vectors(&existing);
     ensure_vector_table().await?;
     import_vectors().await?;
     Ok(serde_json::json!({"indexed": total, "sources": paths.len(), "rebuilt": rebuilt}))
@@ -342,6 +397,11 @@ async fn search(query: &str, mode: Mode, k: usize, limit: usize) -> Result<Vec<H
             content: row.get(1)?,
             source: row.get(2)?,
         });
+    }
+    for document in suite_documents() {
+        if !documents.iter().any(|existing| existing.id == document.id) {
+            documents.push(document);
+        }
     }
     let mut lexical = documents
         .iter()
@@ -459,6 +519,10 @@ async fn semantic_scores(query: &str) -> Result<HashMap<String, f64>> {
     let db = open_db().await?;
     let conn = db.connect()?;
     let mut rows = conn.query("SELECT id,vector FROM embeddings", ()).await?;
+    #[cfg(feature = "fastembed")]
+    let learned_query = learned_embedding(query);
+    #[cfg(not(feature = "fastembed"))]
+    let learned_query: Option<Vec<f32>> = None;
     let mut scored = Vec::new();
     while let Some(row) = rows.next().await? {
         let id: String = row.get(0)?;
@@ -466,7 +530,11 @@ async fn semantic_scores(query: &str) -> Result<HashMap<String, f64>> {
             continue;
         };
         if let Some(vector) = decode_vector(&bytes) {
-            let query_vector = text_vector_sized(query, vector.len());
+            let query_vector = learned_query
+                .as_ref()
+                .filter(|query_vector| query_vector.len() == vector.len())
+                .cloned()
+                .unwrap_or_else(|| text_vector_sized(query, vector.len()));
             scored.push((id, cosine_similarity(&query_vector, &vector)));
         }
     }
@@ -475,6 +543,42 @@ async fn semantic_scores(query: &str) -> Result<HashMap<String, f64>> {
         .into_iter()
         .filter(|(_, score)| *score > 0.0)
         .collect())
+}
+
+#[cfg(feature = "fastembed")]
+fn learned_embedding(text: &str) -> Option<Vec<f32>> {
+    use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
+    let mut model = TextEmbedding::try_new(
+        InitOptions::new(EmbeddingModel::AllMiniLML6V2).with_show_download_progress(false),
+    )
+    .ok()?;
+    model.embed(vec![text], None).ok()?.into_iter().next()
+}
+
+#[cfg(feature = "fastembed")]
+fn write_learned_vectors(documents: &[Document]) -> Result<()> {
+    let Some(mut model) = fastembed::TextEmbedding::try_new(
+        fastembed::InitOptions::new(fastembed::EmbeddingModel::AllMiniLML6V2)
+            .with_show_download_progress(false),
+    )
+    .ok() else {
+        return Ok(());
+    };
+    let texts = documents
+        .iter()
+        .map(|document| document.content.as_str())
+        .collect::<Vec<_>>();
+    let Ok(vectors) = model.embed(texts, None) else {
+        return Ok(());
+    };
+    let path = store_path("embeddings.jsonl");
+    let values = documents
+        .iter()
+        .zip(vectors)
+        .map(|(document, embedding)| serde_json::json!({"id": document.id, "embedding": embedding}))
+        .collect::<Vec<_>>();
+    rhizome::jsonl::atomic_write_jsonl(path, &values)?;
+    Ok(())
 }
 
 async fn get(id: &str) -> Result<Option<Document>> {
