@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use rhizome::{
     index::{Source, SourceRecord},
     lock::{FileLock, LockMode},
@@ -66,6 +66,10 @@ enum Command {
         id: String,
     },
     Status,
+    Doctor,
+    Completions {
+        shell: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
@@ -98,6 +102,58 @@ fn rrf_fuse(lexical: &[String], semantic: &[String], k: usize) -> HashMap<String
         *scores.entry(id.clone()).or_insert(0.0) += 1.0 / (k + rank + 1) as f64;
     }
     scores
+}
+
+fn encode_vector(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+fn decode_vector(bytes: &[u8]) -> Option<Vec<f32>> {
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    Some(
+        chunks
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect(),
+    )
+}
+
+fn cosine_similarity(left: &[f32], right: &[f32]) -> f64 {
+    if left.is_empty() || left.len() != right.len() {
+        return 0.0;
+    }
+    let (mut dot, mut left_norm, mut right_norm) = (0.0f64, 0.0f64, 0.0f64);
+    for (&a, &b) in left.iter().zip(right) {
+        dot += f64::from(a) * f64::from(b);
+        left_norm += f64::from(a) * f64::from(a);
+        right_norm += f64::from(b) * f64::from(b);
+    }
+    if left_norm == 0.0 || right_norm == 0.0 {
+        0.0
+    } else {
+        dot / (left_norm.sqrt() * right_norm.sqrt())
+    }
+}
+
+fn text_vector_sized(text: &str, dimensions: usize) -> Vec<f32> {
+    if dimensions == 0 {
+        return Vec::new();
+    }
+    let mut vector = vec![0.0f32; dimensions];
+    for term in text.to_lowercase().split_whitespace() {
+        let hash = term.bytes().fold(2166136261u32, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(16777619)
+        });
+        let index = (hash as usize) % vector.len();
+        vector[index] += 1.0;
+    }
+    vector
 }
 
 fn store_root() -> PathBuf {
@@ -153,6 +209,7 @@ async fn initialize() -> Result<serde_json::Value> {
         SCHEMA_VERSION,
     )
     .await?;
+    ensure_vector_table().await?;
     Ok(serde_json::json!({"initialized": true, "rebuilt": rebuilt, "database": db_path()}))
 }
 
@@ -267,6 +324,8 @@ async fn index(paths: &[PathBuf]) -> Result<serde_json::Value> {
         SCHEMA_VERSION,
     )
     .await?;
+    ensure_vector_table().await?;
+    import_vectors().await?;
     Ok(serde_json::json!({"indexed": total, "sources": paths.len(), "rebuilt": rebuilt}))
 }
 
@@ -298,19 +357,18 @@ async fn search(query: &str, mode: Mode, k: usize, limit: usize) -> Result<Vec<H
         .iter()
         .map(|(doc, _)| doc.id.clone())
         .collect::<Vec<_>>();
-    let semantic_documents = read_semantic_documents(query).unwrap_or_default();
-    let semantic_ids = semantic_documents
-        .iter()
-        .map(|doc| doc.id.clone())
-        .collect::<Vec<_>>();
+    let semantic_scores = semantic_scores(query).await.unwrap_or_default();
+    let mut semantic_ids = semantic_scores.keys().cloned().collect::<Vec<_>>();
+    semantic_ids.sort_by(|a, b| {
+        semantic_scores[b]
+            .total_cmp(&semantic_scores[a])
+            .then_with(|| a.cmp(b))
+    });
     let semantic_available = !semantic_ids.is_empty();
     let scores = rrf_fuse(&lexical_ids, &semantic_ids, k);
     let mut candidates = HashMap::<String, Document>::new();
     for doc in documents {
         candidates.insert(doc.id.clone(), doc);
-    }
-    for doc in semantic_documents {
-        candidates.entry(doc.id.clone()).or_insert(doc);
     }
     let ids = match mode {
         Mode::Lexical => lexical_ids.clone(),
@@ -352,47 +410,71 @@ fn sort_hits_by_score(hits: &mut [Hit]) {
     hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
 }
 
-fn read_semantic_documents(query: &str) -> Result<Vec<Document>> {
+async fn ensure_vector_table() -> Result<()> {
+    let db = open_db().await?;
+    let conn = db.connect()?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS embeddings (id TEXT PRIMARY KEY, vector BLOB NOT NULL)",
+    )
+    .await?;
+    Ok(())
+}
+
+async fn import_vectors() -> Result<()> {
     let path = store_path("embeddings.jsonl");
+    let db = open_db().await?;
+    let conn = db.connect()?;
+    conn.execute("DELETE FROM embeddings", ()).await?;
     if !path.exists() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let mut reader = rhizome::jsonl::open_jsonl(&path)?;
-    let query_terms = query
-        .to_lowercase()
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    let mut scored = Vec::new();
     while let Some(value) = reader.read_next::<serde_json::Value>()? {
-        let Some(id) = value.get("id").and_then(|v| v.as_str()) else {
+        let (Some(id), Some(vector)) = (
+            value.get("id").and_then(|v| v.as_str()),
+            value
+                .get("embedding")
+                .or_else(|| value.get("vector"))
+                .and_then(|v| v.as_array()),
+        ) else {
             continue;
         };
-        let Some(content) = value
-            .get("content")
-            .or_else(|| value.get("text"))
-            .and_then(|v| v.as_str())
-        else {
-            continue;
-        };
-        let text = content.to_lowercase();
-        let score = query_terms
+        let vector = vector
             .iter()
-            .filter(|term| text.contains(term.as_str()))
-            .count();
-        if score > 0 {
-            scored.push((
-                Document {
-                    id: id.to_owned(),
-                    content: content.to_owned(),
-                    source: String::new(),
-                },
-                score,
-            ));
+            .filter_map(|v| v.as_f64().map(|n| n as f32))
+            .collect::<Vec<_>>();
+        if vector.is_empty() {
+            continue;
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO embeddings (id,vector) VALUES (?,?)",
+            (id, encode_vector(&vector)),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn semantic_scores(query: &str) -> Result<HashMap<String, f64>> {
+    let db = open_db().await?;
+    let conn = db.connect()?;
+    let mut rows = conn.query("SELECT id,vector FROM embeddings", ()).await?;
+    let mut scored = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let id: String = row.get(0)?;
+        let turso::Value::Blob(bytes) = row.get_value(1)? else {
+            continue;
+        };
+        if let Some(vector) = decode_vector(&bytes) {
+            let query_vector = text_vector_sized(query, vector.len());
+            scored.push((id, cosine_similarity(&query_vector, &vector)));
         }
     }
-    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
-    Ok(scored.into_iter().map(|(document, _)| document).collect())
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(scored
+        .into_iter()
+        .filter(|(_, score)| *score > 0.0)
+        .collect())
 }
 
 async fn get(id: &str) -> Result<Option<Document>> {
@@ -498,6 +580,36 @@ async fn run() -> Result<u8> {
             }
         },
         Command::Status => status().await?,
+        Command::Doctor => {
+            let root = store_root().join(".truffle");
+            let report = rhizome::doctor::doctor(
+                &root,
+                root.join("write.lock"),
+                db_path(),
+                &[Source {
+                    path: store_path("records.jsonl"),
+                }],
+                SCHEMA_VERSION,
+            )
+            .await?;
+            serde_json::json!({"store_root_exists": report.store_root_exists, "lock_writable": report.lock_writable, "index_fresh": report.index_fresh, "schema_version": report.schema_version})
+        }
+        Command::Completions { shell } => {
+            let shell = match shell.as_str() {
+                "bash" => rhizome::completions::CompletionShell::Bash,
+                "zsh" => rhizome::completions::CompletionShell::Zsh,
+                "fish" => rhizome::completions::CompletionShell::Fish,
+                "nushell" | "nu" => rhizome::completions::CompletionShell::Nushell,
+                "powershell" => rhizome::completions::CompletionShell::PowerShell,
+                _ => bail!("unsupported shell: {shell}"),
+            };
+            rhizome::completions::generate_completions(
+                &mut Cli::command(),
+                shell,
+                &mut io::stdout(),
+            );
+            return Ok(ExitCode::Success as u8);
+        }
     };
     emit(mode, result)?;
     Ok(ExitCode::Success as u8)
@@ -513,6 +625,21 @@ mod tests {
         assert_eq!(scores["b"], 1.0 / 12.0 + 1.0 / 11.0);
         let default = rrf_fuse(&["b".into()], &["b".into()], DEFAULT_K);
         assert_eq!(default["b"], 2.0 / 61.0);
+    }
+
+    #[test]
+    fn little_endian_vector_blob_round_trips_and_cosine_ranks() {
+        let bytes = encode_vector(&[1.0, 0.0, -0.5]);
+        assert_eq!(decode_vector(&bytes).unwrap(), [1.0, 0.0, -0.5]);
+        assert!(
+            cosine_similarity(&[1.0, 0.0], &[1.0, 0.0])
+                > cosine_similarity(&[1.0, 0.0], &[0.0, 1.0])
+        );
+    }
+
+    #[test]
+    fn malformed_vector_blob_is_ignored() {
+        assert_eq!(decode_vector(&[1, 2, 3]), None);
     }
 
     #[test]
