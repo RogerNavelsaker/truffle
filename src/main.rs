@@ -343,7 +343,7 @@ async fn status() -> Result<serde_json::Value> {
 fn emit(mode: OutputMode, data: serde_json::Value) -> Result<()> {
     match mode {
         OutputMode::Json | OutputMode::Robot | OutputMode::Toon => {
-            println!("{}", Envelope::success(data).to_json()?)
+            println!("{}", Envelope::success(data).serialize(mode)?)
         }
         OutputMode::Human => println!(
             "{}",
@@ -404,6 +404,18 @@ mod tests {
         assert_eq!(scores["b"], 1.0 / 12.0 + 1.0 / 11.0);
         let default = rrf_fuse(&["b".into()], &["b".into()], DEFAULT_K);
         assert_eq!(default["b"], 2.0 / 61.0);
+    }
+
+    #[test]
+    fn toon_format_resolves_and_serializes() {
+        let mode = OutputMode::resolve(["--format", "toon"], false).unwrap();
+        assert_eq!(mode, OutputMode::Toon);
+        assert_eq!(
+            Envelope::success(serde_json::json!({"ready": true}))
+                .serialize(mode)
+                .unwrap(),
+            "ok: true\ndata:\n  ready: true\nerror: null"
+        );
     }
 
     #[test]
