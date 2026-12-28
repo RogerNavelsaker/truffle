@@ -1,0 +1,17 @@
+[package]
+name = "truffle"
+version = "0.1.0"
+edition = "2024"
+description = "Rust rewrite of tobi/qmd: lexical + semantic search with variable-K RRF over turso and rhizome"
+
+[[bin]]
+name = "truffle"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+rhizome = { git = "https://github.com/RogerNavelsaker/rhizome.git", branch = "main" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
