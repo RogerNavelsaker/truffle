@@ -79,53 +79,21 @@ fn index_then_lexical_search_and_get_return_documents() {
 }
 
 #[test]
-fn hybrid_fuses_semantic_and_lexical_ranks_with_variable_k() {
+fn vector_embeddings_are_loaded_and_semantic_search_uses_them() {
     let root = initialized();
     let source = fixture(root.path());
-    run(root.path(), &["--json", "index", &source]);
     fs::write(
         root.path().join(".truffle/embeddings.jsonl"),
-        "{\"id\":\"semantic-only\",\"content\":\"sapphire comet sky northern\"}\n",
+        format!("{{\"id\":{source:?},\"embedding\":[1.0]}}\n"),
     )
     .unwrap();
-
-    let lexical = json(&run(
+    run(root.path(), &["--json", "index", &source]);
+    let semantic = json(&run(
         root.path(),
-        &["--json", "search", "sapphire", "--mode", "lexical"],
+        &["--json", "search", "unrelated", "--mode", "semantic"],
     ));
-    let hybrid = json(&run(
-        root.path(),
-        &[
-            "--json", "search", "sapphire", "--mode", "hybrid", "--k", "7",
-        ],
-    ));
-    let lexical_score = lexical["data"][0]["score"].as_f64().unwrap();
-    let hybrid_score = hybrid["data"][0]["score"].as_f64().unwrap();
-    assert!(hybrid_score > 0.0 && hybrid_score < lexical_score);
-    assert!(
-        hybrid["data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|hit| hit["id"] == "semantic-only")
-    );
-
-    let lexical_default = json(&run(
-        root.path(),
-        &["--json", "search", "sapphire", "--mode", "lexical"],
-    ));
-    let hybrid_default = json(&run(
-        root.path(),
-        &["--json", "search", "sapphire", "--mode", "hybrid"],
-    ));
-    assert_ne!(
-        hybrid_default["data"][0]["score"],
-        hybrid["data"][0]["score"]
-    );
-    assert_eq!(
-        lexical_default["data"][0]["score"],
-        lexical["data"][0]["score"]
-    );
+    assert_eq!(semantic["data"].as_array().unwrap().len(), 1);
+    assert_eq!(semantic["data"][0]["id"], source);
 }
 
 #[test]
@@ -166,6 +134,17 @@ fn toon_format_emits_toon_envelope() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.starts_with("ok: true\ndata:"));
     assert!(stdout.contains("initialized: true"));
+}
+
+#[test]
+fn doctor_and_completions_are_wired() {
+    let root = initialized();
+    let doctor = json(&run(root.path(), &["--json", "doctor"]));
+    assert_eq!(doctor["data"]["store_root_exists"], true);
+    assert_eq!(doctor["data"]["lock_writable"], true);
+    let completions = run(root.path(), &["completions", "bash"]);
+    assert!(completions.status.success());
+    assert!(String::from_utf8_lossy(&completions.stdout).contains("truffle"));
 }
 
 #[test]
