@@ -150,3 +150,13 @@ fn robot_and_json_flags_emit_success_envelopes() {
     let status = json(&run(root.path(), &["--json", "status"]));
     assert_eq!(status["data"]["documents"], 0);
 }
+
+#[test]
+fn toon_format_emits_toon_envelope() {
+    let root = tempfile::tempdir().unwrap();
+    let output = run(root.path(), &["--format", "toon", "init"]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.starts_with("ok: true\ndata:"));
+    assert!(stdout.contains("initialized: true"));
+}
