@@ -3,6 +3,8 @@ use std::{
     fs,
     path::Path,
     process::{Command, Output},
+    thread,
+    time::Duration,
 };
 use tempfile::TempDir;
 
@@ -168,4 +170,71 @@ fn get_missing_document_returns_not_found_exit_code() {
     assert_eq!(output.status.code(), Some(3));
     let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(envelope["error"]["code"], "not_found");
+}
+
+#[test]
+fn indexing_recovers_from_a_corrupt_index_database() {
+    let root = initialized();
+    fs::write(root.path().join("notes.md"), "recoverable record").unwrap();
+    fs::write(
+        root.path().join(".truffle/index.db"),
+        b"not a sqlite database",
+    )
+    .unwrap();
+
+    let output = run(
+        root.path(),
+        &[
+            "--json",
+            "index",
+            root.path().join("notes.md").to_str().unwrap(),
+        ],
+    );
+    assert_eq!(json(&output)["data"]["indexed"], 1);
+    assert_eq!(
+        json(&run(
+            root.path(),
+            &["--json", "search", "recoverable", "--mode", "lexical"]
+        ))["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn indexing_waits_for_the_store_write_lock() {
+    let root = initialized();
+    let source = root.path().join("notes.md");
+    fs::write(&source, "lock contention record").unwrap();
+    let lock = rhizome::lock::FileLock::acquire(
+        root.path().join(".truffle/write.lock"),
+        rhizome::lock::LockMode::Exclusive,
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let root_path = root.path().to_path_buf();
+    let source_path = source.to_string_lossy().to_string();
+    let child = thread::spawn(move || run(&root_path, &["--json", "index", &source_path]));
+    thread::sleep(Duration::from_millis(150));
+    drop(lock);
+    assert_eq!(json(&child.join().unwrap())["data"]["indexed"], 1);
+}
+
+#[test]
+fn search_discovers_documents_from_sibling_suite_stores() {
+    let root = initialized();
+    let seeds = root.path().join(".seeds");
+    fs::create_dir_all(&seeds).unwrap();
+    fs::write(
+        seeds.join("records.jsonl"),
+        "{\"id\":\"seed-doc\",\"content\":\"a unique seedling phrase\"}\n",
+    )
+    .unwrap();
+    let results = json(&run(
+        root.path(),
+        &["--json", "search", "seedling", "--mode", "lexical"],
+    ));
+    assert_eq!(results["data"][0]["id"], "seed-doc");
 }
