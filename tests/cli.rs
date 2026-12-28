@@ -102,6 +102,13 @@ fn hybrid_fuses_semantic_and_lexical_ranks_with_variable_k() {
     let lexical_score = lexical["data"][0]["score"].as_f64().unwrap();
     let hybrid_score = hybrid["data"][0]["score"].as_f64().unwrap();
     assert!(hybrid_score > 0.0 && hybrid_score < lexical_score);
+    assert!(
+        hybrid["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["id"] == "semantic-only")
+    );
 
     let lexical_default = json(&run(
         root.path(),
@@ -159,4 +166,27 @@ fn toon_format_emits_toon_envelope() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.starts_with("ok: true\ndata:"));
     assert!(stdout.contains("initialized: true"));
+}
+
+#[test]
+fn indexing_uses_rebuild_if_changed_for_unchanged_sources() {
+    let root = initialized();
+    let source = fixture(root.path());
+    let first = json(&run(root.path(), &["--json", "index", &source]));
+    let second = json(&run(root.path(), &["--json", "index", &source]));
+    assert_eq!(first["data"]["rebuilt"], true);
+    assert_eq!(second["data"]["rebuilt"], false);
+
+    fs::write(&source, "changed contents").unwrap();
+    let changed = json(&run(root.path(), &["--json", "index", &source]));
+    assert_eq!(changed["data"]["rebuilt"], true);
+}
+
+#[test]
+fn get_missing_document_returns_not_found_exit_code() {
+    let root = initialized();
+    let output = run(root.path(), &["--json", "get", "missing"]);
+    assert_eq!(output.status.code(), Some(3));
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error"]["code"], "not_found");
 }
