@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use rhizome::{
     index::{Source, SourceRecord},
     lock::{FileLock, LockMode},
@@ -8,7 +8,7 @@ use rhizome::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{self},
     path::{Path, PathBuf},
@@ -136,7 +136,13 @@ enum Command {
         explain: bool,
         #[arg(long)]
         full: bool,
+        #[arg(long)]
+        expand_graph: bool,
     },
+    Eval {
+        qrels: PathBuf,
+    },
+    Capabilities,
     Get {
         id: String,
         #[arg(long)]
@@ -173,6 +179,8 @@ struct Hit {
     id: String,
     content: String,
     score: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expanded_from: Option<String>,
 }
 
 fn rrf_fuse(lexical: &[String], semantic: &[String], k: usize) -> HashMap<String, f64> {
@@ -236,6 +244,7 @@ fn suite_documents() -> Vec<Document> {
         .flat_map(|store| {
             let root = store.root.join(&store.marker);
             let paths = match store.name.as_str() {
+                "mycelium" => vec![root.join("graph.jsonl")],
                 "seeds" => vec![root.join("issues.jsonl")],
                 "canopy" => vec![root.join("prompts.jsonl")],
                 "scion" => vec![root.join("handoffs.jsonl")],
@@ -259,7 +268,19 @@ fn suite_documents() -> Vec<Document> {
                     if let Some(id) = value.get("id").and_then(|id| id.as_str()) {
                         docs.push(Document {
                             id: id.to_owned(),
-                            content: value.to_string(),
+                            content: [
+                                "title",
+                                "goal",
+                                "description",
+                                "body",
+                                "content",
+                                "objective",
+                                "summary",
+                            ]
+                            .iter()
+                            .filter_map(|field| value.get(field).and_then(|v| v.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
                             source: store.name.clone(),
                         });
                     }
@@ -614,6 +635,7 @@ async fn search(
                 id: document.id.clone(),
                 content: document.content.clone(),
                 score,
+                expanded_from: None,
             })
         })
         .collect::<Vec<_>>();
@@ -837,7 +859,126 @@ fn read_stored_documents() -> Result<Vec<Document>> {
         .collect()
 }
 
+fn cli_command() -> clap::Command {
+    ["json", "robot", "format", "quiet"]
+        .into_iter()
+        .fold(Cli::command(), |cmd, name| {
+            cmd.mut_arg(name, |arg| arg.global(true))
+        })
+}
+
+fn expand_graph_hits(hits: &mut Vec<Hit>) -> Result<()> {
+    let current = std::env::current_dir()?;
+    let Some(store) = rhizome::StoreRef::discover(current, "mycelium", ".mycelium") else {
+        return Ok(());
+    };
+    let path = store.root.join(store.marker).join("graph.jsonl");
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut reader = rhizome::jsonl::open_jsonl(path)?;
+    let mut graph = HashMap::new();
+    while let Some(value) = reader.read_next::<serde_json::Value>()? {
+        if let Some(id) = value.get("id").and_then(|v| v.as_str()) {
+            graph.insert(id.to_owned(), value.clone());
+        }
+    }
+    let docs: HashMap<_, _> = suite_documents()
+        .into_iter()
+        .filter(|d| d.source == "mycelium")
+        .map(|d| (d.id.clone(), d))
+        .collect();
+    let mut seen: HashSet<String> = hits.iter().map(|h| h.id.clone()).collect();
+    let mut expanded = Vec::new();
+    for hit in hits.iter() {
+        if let Some(neighbors) = graph
+            .get(&hit.id)
+            .and_then(|v| v.get("neighbors"))
+            .and_then(|v| v.as_array())
+        {
+            for neighbor in neighbors {
+                if let Some(id) = neighbor.get("id").and_then(|v| v.as_str())
+                    && let Some(doc) = docs.get(id)
+                    && seen.insert(id.to_owned())
+                {
+                    expanded.push(Hit {
+                        id: id.to_owned(),
+                        content: doc.content.clone(),
+                        score: 0.0,
+                        expanded_from: Some(hit.id.clone()),
+                    });
+                }
+            }
+        }
+    }
+    hits.extend(expanded);
+    Ok(())
+}
+
+async fn evaluate(path: &Path) -> Result<serde_json::Value> {
+    let mut queries: std::collections::BTreeMap<String, HashSet<String>> =
+        std::collections::BTreeMap::new();
+    for (line_no, line) in fs::read_to_string(path)?.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(line)
+            .with_context(|| format!("invalid qrels line {}", line_no + 1))?;
+        let query = value
+            .get("query")
+            .and_then(|v| v.as_str())
+            .context("qrels requires query")?;
+        let ids = value
+            .get("relevant_ids")
+            .and_then(|v| v.as_array())
+            .context("qrels requires relevant_ids array")?;
+        let set = queries.entry(query.to_owned()).or_default();
+        for id in ids {
+            set.insert(
+                id.as_str()
+                    .context("relevant_ids must contain strings")?
+                    .to_owned(),
+            );
+        }
+    }
+    if queries.is_empty() || queries.values().any(HashSet::is_empty) {
+        bail!("qrels must contain queries with relevant_ids");
+    }
+    let mut results = serde_json::Map::new();
+    for mode in [Mode::Lexical, Mode::Hybrid] {
+        let (mut recall, mut mrr) = (0.0, 0.0);
+        let mut fallback_queries = 0;
+        for (query, relevant) in &queries {
+            let (hits, reason) = search(query, mode, DEFAULT_K, usize::MAX).await?;
+            if reason.is_some() {
+                fallback_queries += 1;
+            }
+            recall += hits
+                .iter()
+                .take(5)
+                .filter(|h| relevant.contains(&h.id))
+                .count() as f64
+                / relevant.len() as f64;
+            if let Some(rank) = hits.iter().position(|h| relevant.contains(&h.id)) {
+                mrr += 1.0 / (rank + 1) as f64;
+            }
+        }
+        results.insert(format!("{mode:?}").to_lowercase(), serde_json::json!({"recall@5": recall / queries.len() as f64, "mrr": mrr / queries.len() as f64, "semantic_fallback_queries": fallback_queries}));
+    }
+    Ok(serde_json::json!({"queries": queries.len(), "modes": results}))
+}
+
+fn capabilities() -> serde_json::Value {
+    let mut command = cli_command();
+    command.build();
+    let commands = command.get_subcommands().map(|sub| serde_json::json!({"name": sub.get_name(), "arguments": sub.get_arguments().map(|arg| serde_json::json!({"name": arg.get_id().as_str(), "long": arg.get_long(), "required": arg.is_required_set()})).collect::<Vec<_>>() })).collect::<Vec<_>>();
+    serde_json::json!({"schema_version": 1, "commands": commands, "qrels": {"format": "jsonl", "fields": {"query": "string", "relevant_ids": "array of strings"}}, "output": "rhizome envelope"})
+}
+
 async fn get_range(spec: &str) -> Result<Option<Document>> {
+    if let Some(doc) = get(spec).await? {
+        return Ok(Some(doc));
+    }
     let mut parts = spec.rsplitn(3, ':');
     let last = parts.next().unwrap_or(spec);
     let (id, from, count) = if let Ok(number) = last.parse::<usize>() {
@@ -873,6 +1014,13 @@ async fn get_range(spec: &str) -> Result<Option<Document>> {
 }
 
 async fn get(id: &str) -> Result<Option<Document>> {
+    if let Some((suite, item)) = id.split_once(':')
+        && let Some(doc) = suite_documents()
+            .into_iter()
+            .find(|doc| doc.source == suite && doc.id == item)
+    {
+        return Ok(Some(doc));
+    }
     let db = open_db().await?;
     let conn = db.connect()?;
     let mut rows = conn
@@ -959,7 +1107,8 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run() -> Result<u8> {
-    let cli = Cli::parse();
+    let matches = cli_command().get_matches();
+    let cli = Cli::from_arg_matches(&matches)?;
     let mode = cli.output.resolve();
     match execute(cli.command, mode).await {
         Ok(code) => Ok(code),
@@ -990,9 +1139,13 @@ async fn execute(command: Command, mode: OutputMode) -> Result<u8> {
             min_score,
             explain,
             full,
+            expand_graph,
         } => {
             let (mut hits, semantic_reason) = search(&query, mode, k, usize::MAX).await?;
             hits.retain(|hit| hit.score >= min_score);
+            if expand_graph {
+                expand_graph_hits(&mut hits)?;
+            }
             hits.truncate(limit);
             if !full {
                 for hit in &mut hits {
@@ -1006,6 +1159,18 @@ async fn execute(command: Command, mode: OutputMode) -> Result<u8> {
                 }
             }
             value
+        }
+        Command::Eval { qrels } => evaluate(&qrels).await?,
+        Command::Capabilities => {
+            emit(
+                if mode == OutputMode::Human {
+                    OutputMode::Json
+                } else {
+                    mode
+                },
+                capabilities(),
+            )?;
+            return Ok(ExitCode::Success as u8);
         }
         Command::Get { id, full: _ } => match get_range(&id).await? {
             Some(doc) => serde_json::to_value(doc)?,
@@ -1060,7 +1225,7 @@ async fn execute(command: Command, mode: OutputMode) -> Result<u8> {
                 _ => bail!("unsupported shell: {shell}"),
             };
             rhizome::completions::generate_completions(
-                &mut Cli::command(),
+                &mut cli_command(),
                 shell,
                 &mut io::stdout(),
             );
@@ -1111,6 +1276,7 @@ mod tests {
                 id: id.into(),
                 content: String::new(),
                 score: scores[id],
+                expanded_from: None,
             })
             .collect::<Vec<_>>();
         sort_hits_by_score(&mut hits);

@@ -381,3 +381,70 @@ fn command_errors_use_machine_envelopes() {
             .contains("not initialized")
     );
 }
+
+#[test]
+fn federated_get_and_graph_expansion() {
+    let root = initialized();
+    let graph = root.path().join(".mycelium");
+    fs::create_dir(&graph).unwrap();
+    fs::write(graph.join("graph.jsonl"), concat!(
+        "{\"id\":\"a\",\"title\":\"unique orchid\",\"description\":\"first note\",\"neighbors\":[{\"id\":\"b\"}]}\n",
+        "{\"id\":\"b\",\"title\":\"neighbor note\",\"neighbors\":[]}\n"
+    )).unwrap();
+    let direct = json(&run(
+        root.path(),
+        &["search", "orchid", "--mode", "lexical"],
+    ));
+    assert_eq!(direct["data"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        direct["data"][0]["content"],
+        "1: unique orchid\n2: first note"
+    );
+    let doc = json(&run(root.path(), &["get", "mycelium:a"]));
+    assert_eq!(doc["data"]["content"], "unique orchid\nfirst note");
+    let expanded = json(&run(
+        root.path(),
+        &["search", "orchid", "--mode", "lexical", "--expand-graph"],
+    ));
+    assert_eq!(expanded["data"][0]["id"], "a");
+    assert_eq!(expanded["data"][1]["id"], "b");
+    assert_eq!(expanded["data"][1]["expanded_from"], "a");
+}
+
+#[test]
+fn eval_and_capabilities_report_machine_readable_results() {
+    let root = initialized();
+    let source = fixture(root.path());
+    json(&run(root.path(), &["index", &source]));
+    let qrels = root.path().join("qrels.jsonl");
+    fs::write(
+        &qrels,
+        format!(
+            "{}\n",
+            serde_json::json!({"query": "sapphire", "relevant_ids": [source, "missing"]})
+        ),
+    )
+    .unwrap();
+    let eval = json(&run(
+        root.path(),
+        &["eval", qrels.to_str().unwrap(), "--json"],
+    ));
+    assert_eq!(eval["data"]["modes"]["lexical"]["recall@5"], 0.5);
+    assert_eq!(eval["data"]["modes"]["hybrid"]["mrr"], 1.0);
+    assert_eq!(
+        eval["data"]["modes"]["hybrid"]["semantic_fallback_queries"],
+        1
+    );
+    let caps = json(&run(root.path(), &["capabilities", "--json"]));
+    assert!(
+        caps["data"]["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "eval")
+    );
+    assert_eq!(
+        json(&run(root.path(), &["doctor", "--json"]))["data"]["store_root_exists"],
+        true
+    );
+}
