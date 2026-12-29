@@ -228,7 +228,7 @@ fn search_discovers_documents_from_sibling_suite_stores() {
     let seeds = root.path().join(".seeds");
     fs::create_dir_all(&seeds).unwrap();
     fs::write(
-        seeds.join("records.jsonl"),
+        seeds.join("issues.jsonl"),
         "{\"id\":\"seed-doc\",\"content\":\"a unique seedling phrase\"}\n",
     )
     .unwrap();
@@ -237,4 +237,107 @@ fn search_discovers_documents_from_sibling_suite_stores() {
         &["--json", "search", "seedling", "--mode", "lexical"],
     ));
     assert_eq!(results["data"][0]["id"], "seed-doc");
+}
+
+#[test]
+fn directory_reindex_prunes_deleted_files() {
+    let root = initialized();
+    let dir = root.path().join("docs");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("one.md"), "first pineapple").unwrap();
+    fs::write(dir.join("two.md"), "second papaya").unwrap();
+    let path = dir.to_str().unwrap();
+    json(&run(root.path(), &["index", path]));
+    fs::remove_file(dir.join("two.md")).unwrap();
+    json(&run(root.path(), &["index", path]));
+    let result = json(&run(
+        root.path(),
+        &["search", "papaya", "--mode", "lexical"],
+    ));
+    assert!(result["data"].as_array().unwrap().is_empty());
+    assert!(
+        !fs::read_to_string(root.path().join(".truffle/documents.jsonl"))
+            .unwrap()
+            .contains("papaya")
+    );
+}
+
+#[test]
+fn human_output_ranges_and_query_operators() {
+    let root = initialized();
+    let path = root.path().join("a.md");
+    fs::write(&path, "first line\nblue moon rises\nlast line").unwrap();
+    let id = path.to_str().unwrap();
+    json(&run(root.path(), &["index", id]));
+    let output = run(
+        root.path(),
+        &["--format", "human", "search", "blue", "--mode", "lexical"],
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("blue moon"));
+    let range = json(&run(root.path(), &["get", &format!("{id}:2:1")]));
+    assert_eq!(range["data"]["content"], "blue moon rises");
+    let matches = json(&run(
+        root.path(),
+        &["search", "\"blue moon\" -last", "--mode", "lexical"],
+    ));
+    assert!(matches["data"].as_array().unwrap().is_empty());
+    let matches = json(&run(
+        root.path(),
+        &["search", "\"blue moon\"", "--mode", "lexical"],
+    ));
+    assert_eq!(matches["data"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn suite_store_and_nested_init() {
+    let root = initialized();
+    fs::create_dir(root.path().join(".seeds")).unwrap();
+    fs::write(
+        root.path().join(".seeds/issues.jsonl"),
+        "{\"id\":\"issue-1\",\"title\":\"celestial kiwi\"}\n",
+    )
+    .unwrap();
+    let hits = json(&run(root.path(), &["search", "kiwi", "--mode", "lexical"]));
+    assert_eq!(hits["data"][0]["id"], "issue-1");
+    let nested = root.path().join("nested");
+    fs::create_dir(&nested).unwrap();
+    json(&run(&nested, &["init"]));
+    assert!(!nested.join(".truffle").exists());
+}
+
+#[test]
+fn long_document_search_snippet_identifies_matching_line() {
+    let root = initialized();
+    let path = root.path().join("long.md");
+    let mut content = (0..900).map(|_| "filler").collect::<Vec<_>>().join(" ");
+    content.push_str("\nneedle on second line\nmore text");
+    fs::write(&path, &content).unwrap();
+    json(&run(root.path(), &["index", path.to_str().unwrap()]));
+    let hits = json(&run(
+        root.path(),
+        &["search", "needle", "--mode", "lexical"],
+    ));
+    assert!(
+        hits["data"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("2: needle")
+    );
+    let document = json(&run(root.path(), &["get", path.to_str().unwrap()]));
+    assert_eq!(document["data"]["content"], content);
+}
+
+#[test]
+fn command_errors_use_machine_envelopes() {
+    let root = tempfile::tempdir().unwrap();
+    let output = run(root.path(), &["--json", "status"]);
+    assert!(!output.status.success());
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["ok"], false);
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not initialized")
+    );
 }

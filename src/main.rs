@@ -3,14 +3,14 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use rhizome::{
     index::{Source, SourceRecord},
     lock::{FileLock, LockMode},
-    output::{Envelope, ExitCode, OutputMode},
+    output::{Envelope, ExitCode, OutputArgs, OutputMode},
     ui,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs,
-    io::{self, IsTerminal},
+    io::{self},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -19,30 +19,97 @@ use turso::{Builder, Database};
 const DEFAULT_K: usize = 60;
 const SCHEMA_VERSION: u32 = 1;
 
-fn lexical_score(query: &str, content: &str) -> f64 {
-    let content = content.to_lowercase();
-    query
-        .to_lowercase()
-        .split_whitespace()
-        .map(|term| {
-            content.match_indices(term).count() as f64
-                / (1.0 + content.split_whitespace().count() as f64 / 100.0)
+fn tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn query_parts(query: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut positive = Vec::new();
+    let mut negative = Vec::new();
+    let mut phrases = Vec::new();
+    let mut chars = query.chars().peekable();
+    while chars.peek().is_some() {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let negated = chars.peek() == Some(&'-');
+        if negated {
+            chars.next();
+        }
+        let quoted = chars.peek() == Some(&'"');
+        if quoted {
+            chars.next();
+        }
+        let mut part = String::new();
+        while let Some(&c) = chars.peek() {
+            if (quoted && c == '"') || (!quoted && c.is_whitespace()) {
+                break;
+            }
+            part.push(c);
+            chars.next();
+        }
+        if quoted && chars.peek() == Some(&'"') {
+            chars.next();
+        }
+        let part = tokens(&part).join(" ");
+        if part.is_empty() {
+            continue;
+        }
+        if negated {
+            negative.push(part);
+        } else if quoted {
+            phrases.push(part);
+        } else {
+            positive.extend(tokens(&part));
+        }
+    }
+    (positive, phrases, negative)
+}
+
+fn lexical_scores(query: &str, documents: &[Document]) -> Vec<f64> {
+    let (mut terms, phrases, negative) = query_parts(query);
+    for phrase in &phrases {
+        terms.extend(tokens(phrase));
+    }
+    terms.sort();
+    terms.dedup();
+    let corpus: Vec<Vec<String>> = documents.iter().map(|d| tokens(&d.content)).collect();
+    let average = corpus.iter().map(Vec::len).sum::<usize>() as f64 / corpus.len().max(1) as f64;
+    corpus
+        .iter()
+        .map(|words| {
+            let joined = format!(" {} ", words.join(" "));
+            if phrases.iter().any(|p| !joined.contains(&format!(" {p} ")))
+                || negative.iter().any(|p| joined.contains(&format!(" {p} ")))
+            {
+                return 0.0;
+            }
+            terms
+                .iter()
+                .map(|term| {
+                    let frequency = words.iter().filter(|w| *w == term).count() as f64;
+                    let df = corpus.iter().filter(|doc| doc.contains(term)).count() as f64;
+                    let idf = (1.0 + (corpus.len() as f64 - df + 0.5) / (df + 0.5)).ln();
+                    idf * frequency * 2.2
+                        / (frequency + 1.2 * (0.25 + 0.75 * words.len() as f64 / average.max(1.0)))
+                })
+                .sum()
         })
-        .sum()
+        .collect()
 }
 
 #[derive(Parser)]
 #[command(
     name = "truffle",
+    version,
     about = "Rust rewrite of tobi/qmd: lexical + semantic search with variable-K RRF over turso and rhizome"
 )]
 struct Cli {
-    #[arg(long, global = true, conflicts_with = "json")]
-    robot: bool,
-    #[arg(long, global = true)]
-    json: bool,
-    #[arg(long, global = true, value_name = "FORMAT", value_parser = ["human", "json", "robot", "toon"])]
-    format: Option<String>,
+    #[command(flatten)]
+    output: OutputArgs,
     #[command(subcommand)]
     command: Command,
 }
@@ -61,10 +128,23 @@ enum Command {
         k: usize,
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        #[arg(long, default_value_t = 0.0)]
+        min_score: f64,
+        #[arg(long)]
+        explain: bool,
+        #[arg(long)]
+        full: bool,
     },
     Get {
         id: String,
+        #[arg(long)]
+        full: bool,
     },
+    Ls,
+    MultiGet {
+        ids: Vec<String>,
+    },
+    Cleanup,
     Status,
     Doctor,
     Completions {
@@ -167,17 +247,36 @@ fn suite_documents() -> Vec<Document> {
         .into_iter()
         .filter(|store| store.name != "truffle")
         .flat_map(|store| {
-            let path = store.root.join(&store.marker).join("records.jsonl");
-            let Ok(mut reader) = rhizome::jsonl::open_jsonl(path) else {
-                return Vec::new();
+            let root = store.root.join(&store.marker);
+            let paths = match store.name.as_str() {
+                "seeds" => vec![root.join("issues.jsonl")],
+                "canopy" => vec![root.join("prompts.jsonl")],
+                "scion" => vec![root.join("handoffs.jsonl")],
+                "espalier" => vec![root.join("specs.jsonl"), root.join("plans.jsonl")],
+                "mulch" => fs::read_dir(root.join("expertise"))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+                    .collect(),
+                _ => Vec::new(),
             };
             let mut docs = Vec::new();
-            while let Ok(Some(record)) = reader.read_next::<SourceRecord>() {
-                docs.push(Document {
-                    id: record.id,
-                    content: record.content,
-                    source: store.name.clone(),
-                });
+            for path in paths {
+                let Ok(mut reader) = rhizome::jsonl::open_jsonl(path) else {
+                    continue;
+                };
+                while let Ok(Some(value)) = reader.read_next::<serde_json::Value>() {
+                    if let Some(id) = value.get("id").and_then(|id| id.as_str()) {
+                        docs.push(Document {
+                            id: id.to_owned(),
+                            content: value.to_string(),
+                            source: store.name.clone(),
+                        });
+                    }
+                }
             }
             docs
         })
@@ -231,7 +330,7 @@ async fn remove_corrupt_database(path: &Path) -> Result<bool> {
 }
 
 async fn initialize() -> Result<serde_json::Value> {
-    let root = std::env::current_dir()?;
+    let root = store_root();
     let store = root.join(".truffle");
     fs::create_dir_all(&store)?;
     let ignore = root.join(".gitignore");
@@ -317,8 +416,8 @@ fn read_documents(path: &Path) -> Result<Vec<Document>> {
     }
 }
 
-async fn index(paths: &[PathBuf]) -> Result<serde_json::Value> {
-    if paths.is_empty() {
+async fn index(paths: &[PathBuf], cleanup: bool) -> Result<serde_json::Value> {
+    if paths.is_empty() && !cleanup {
         bail!("index requires at least one path");
     }
     let _lock = FileLock::acquire(
@@ -335,11 +434,18 @@ async fn index(paths: &[PathBuf]) -> Result<serde_json::Value> {
     } else {
         Vec::new()
     };
+    let before = existing.len();
+    if cleanup {
+        existing.retain(|doc| Path::new(&doc.source).exists());
+    }
+    let removed = before - existing.len();
     let mut total = 0;
     for path in paths {
         let docs = read_documents(path).with_context(|| format!("reading {}", path.display()))?;
         let source = path.to_string_lossy().to_string();
-        existing.retain(|doc| doc.source != source);
+        existing.retain(|doc| {
+            doc.source != source && !(path.is_dir() && Path::new(&doc.source).starts_with(path))
+        });
         total += docs.len();
         existing.extend(docs);
     }
@@ -381,7 +487,9 @@ async fn index(paths: &[PathBuf]) -> Result<serde_json::Value> {
     let _ = write_learned_vectors(&existing);
     ensure_vector_table().await?;
     import_vectors().await?;
-    Ok(serde_json::json!({"indexed": total, "sources": paths.len(), "rebuilt": rebuilt}))
+    Ok(
+        serde_json::json!({"indexed": total, "sources": paths.len(), "rebuilt": rebuilt, "removed": removed}),
+    )
 }
 
 async fn search(query: &str, mode: Mode, k: usize, limit: usize) -> Result<Vec<Hit>> {
@@ -398,17 +506,52 @@ async fn search(query: &str, mode: Mode, k: usize, limit: usize) -> Result<Vec<H
             source: row.get(2)?,
         });
     }
+    let stored = read_stored_documents()?
+        .into_iter()
+        .map(|document| (document.id.clone(), document))
+        .collect::<HashMap<_, _>>();
+    for document in &mut documents {
+        if let Some(original) = stored.get(&document.id) {
+            *document = original.clone();
+        }
+    }
     for document in suite_documents() {
         if !documents.iter().any(|existing| existing.id == document.id) {
             documents.push(document);
         }
     }
+    let mut chunks = Vec::new();
+    let mut chunk_owners = Vec::new();
+    for (owner, doc) in documents.iter().enumerate() {
+        let words: Vec<&str> = doc.content.split_whitespace().collect();
+        for chunk in words.chunks(850) {
+            chunks.push(Document {
+                id: doc.id.clone(),
+                content: chunk.join(" "),
+                source: doc.source.clone(),
+            });
+            chunk_owners.push(owner);
+        }
+    }
+    let mut lexical_values = vec![0.0_f64; documents.len()];
+    for (score, owner) in lexical_scores(query, &chunks).into_iter().zip(chunk_owners) {
+        lexical_values[owner] = lexical_values[owner].max(score);
+    }
+    let (_, _, negative) = query_parts(query);
+    for (document, score) in documents.iter().zip(&mut lexical_values) {
+        let content = format!(" {} ", tokens(&document.content).join(" "));
+        if negative
+            .iter()
+            .any(|term| content.contains(&format!(" {term} ")))
+        {
+            *score = 0.0;
+        }
+    }
     let mut lexical = documents
         .iter()
-        .filter_map(|doc| {
-            let score = lexical_score(query, &doc.content);
-            (score > 0.0).then(|| (doc.clone(), score))
-        })
+        .zip(lexical_values)
+        .filter(|(_, score)| *score > 0.0)
+        .map(|(doc, score)| (doc.clone(), score))
         .collect::<Vec<_>>();
     lexical.sort_by(|(a, score_a), (b, score_b)| {
         score_b.total_cmp(score_a).then_with(|| a.id.cmp(&b.id))
@@ -449,8 +592,19 @@ async fn search(query: &str, mode: Mode, k: usize, limit: usize) -> Result<Vec<H
         .into_iter()
         .filter_map(|id| {
             let document = candidates.get(&id)?;
+            let (_, phrases, negative) = query_parts(query);
+            let normalized = format!(" {} ", tokens(&document.content).join(" "));
+            if phrases
+                .iter()
+                .any(|phrase| !normalized.contains(&format!(" {phrase} ")))
+                || negative
+                    .iter()
+                    .any(|term| normalized.contains(&format!(" {term} ")))
+            {
+                return None;
+            }
             let score = if mode == Mode::Lexical || !semantic_available {
-                1.0 / (lexical.iter().position(|(doc, _)| doc.id == id)? + 1) as f64
+                lexical.iter().find(|(doc, _)| doc.id == id)?.1
             } else {
                 scores.get(&id).copied().unwrap_or(0.0)
             };
@@ -546,39 +700,120 @@ async fn semantic_scores(query: &str) -> Result<HashMap<String, f64>> {
 }
 
 #[cfg(feature = "fastembed")]
+fn embedding_model() -> &'static std::sync::Mutex<Option<fastembed::TextEmbedding>> {
+    static MODEL: std::sync::OnceLock<std::sync::Mutex<Option<fastembed::TextEmbedding>>> =
+        std::sync::OnceLock::new();
+    MODEL.get_or_init(|| {
+        std::sync::Mutex::new(
+            fastembed::TextEmbedding::try_new(
+                fastembed::InitOptions::new(fastembed::EmbeddingModel::AllMiniLML6V2)
+                    .with_show_download_progress(false),
+            )
+            .ok(),
+        )
+    })
+}
+
+#[cfg(feature = "fastembed")]
 fn learned_embedding(text: &str) -> Option<Vec<f32>> {
-    use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
-    let mut model = TextEmbedding::try_new(
-        InitOptions::new(EmbeddingModel::AllMiniLML6V2).with_show_download_progress(false),
-    )
-    .ok()?;
-    model.embed(vec![text], None).ok()?.into_iter().next()
+    embedding_model()
+        .lock()
+        .ok()?
+        .as_mut()?
+        .embed(vec![text], None)
+        .ok()?
+        .into_iter()
+        .next()
 }
 
 #[cfg(feature = "fastembed")]
 fn write_learned_vectors(documents: &[Document]) -> Result<()> {
-    let Some(mut model) = fastembed::TextEmbedding::try_new(
-        fastembed::InitOptions::new(fastembed::EmbeddingModel::AllMiniLML6V2)
-            .with_show_download_progress(false),
-    )
-    .ok() else {
+    let mut guard = embedding_model()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("embedding model lock poisoned"))?;
+    let Some(model) = guard.as_mut() else {
         return Ok(());
     };
     let texts = documents
         .iter()
         .map(|document| document.content.as_str())
         .collect::<Vec<_>>();
-    let Ok(vectors) = model.embed(texts, None) else {
-        return Ok(());
-    };
-    let path = store_path("embeddings.jsonl");
+    let vectors = model.embed(texts, None)?;
     let values = documents
         .iter()
         .zip(vectors)
         .map(|(document, embedding)| serde_json::json!({"id": document.id, "embedding": embedding}))
         .collect::<Vec<_>>();
-    rhizome::jsonl::atomic_write_jsonl(path, &values)?;
+    rhizome::jsonl::atomic_write_jsonl(store_path("embeddings.jsonl"), &values)?;
     Ok(())
+}
+
+fn snippet(content: &str, query: &str) -> String {
+    let (terms, phrases, _) = query_parts(query);
+    let needle = phrases
+        .first()
+        .or_else(|| terms.first())
+        .map(String::as_str)
+        .unwrap_or("");
+    let lines: Vec<&str> = content.lines().collect();
+    let center = lines
+        .iter()
+        .position(|line| line.to_lowercase().contains(needle))
+        .unwrap_or(0);
+    let start = center.saturating_sub(2);
+    let end = (center + 3).min(lines.len());
+    lines[start..end]
+        .iter()
+        .enumerate()
+        .map(|(i, line)| format!("{}: {}", start + i + 1, line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn read_stored_documents() -> Result<Vec<Document>> {
+    let path = store_path("documents.jsonl");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    fs::read_to_string(path)?
+        .lines()
+        .map(|line| serde_json::from_str(line).map_err(Into::into))
+        .collect()
+}
+
+async fn get_range(spec: &str) -> Result<Option<Document>> {
+    let mut parts = spec.rsplitn(3, ':');
+    let last = parts.next().unwrap_or(spec);
+    let (id, from, count) = if let Ok(number) = last.parse::<usize>() {
+        let prefix = parts.next().context("missing document id")?;
+        if let Ok(start) = prefix.parse::<usize>() {
+            (
+                parts.next().context("missing document id")?,
+                start,
+                Some(number),
+            )
+        } else {
+            (prefix, number, None)
+        }
+    } else {
+        (spec, 1, None)
+    };
+    if from == 0 {
+        bail!("line numbers start at 1");
+    }
+    let mut doc = get(id).await?;
+    if let Some(document) = &mut doc
+        && (from != 1 || count.is_some())
+    {
+        document.content = document
+            .content
+            .lines()
+            .skip(from - 1)
+            .take(count.unwrap_or(usize::MAX))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    Ok(doc)
 }
 
 async fn get(id: &str) -> Result<Option<Document>> {
@@ -589,16 +824,16 @@ async fn get(id: &str) -> Result<Option<Document>> {
         .await?;
     match rows.next().await? {
         Some(row) => {
-            let records = fs::read_to_string(store_path("documents.jsonl"))?;
-            let source = records
-                .lines()
-                .filter_map(|line| serde_json::from_str::<Document>(line).ok())
+            if let Some(document) = read_stored_documents()?
+                .into_iter()
                 .find(|doc| doc.id == id)
-                .map_or_else(String::new, |doc| doc.source);
+            {
+                return Ok(Some(document));
+            }
             Ok(Some(Document {
                 id: row.get(0)?,
                 content: row.get(1)?,
-                source,
+                source: row.get(2)?,
             }))
         }
         None => Ok(None),
@@ -619,14 +854,39 @@ fn emit(mode: OutputMode, data: serde_json::Value) -> Result<()> {
         OutputMode::Json | OutputMode::Robot | OutputMode::Toon => {
             println!("{}", Envelope::success(data).serialize(mode)?)
         }
-        OutputMode::Human => println!(
-            "{}",
-            ui::header(
-                "truffle",
-                env!("CARGO_PKG_VERSION"),
-                ui::Style::for_stdout()
-            )
-        ),
+        OutputMode::Human => {
+            let rows = match data {
+                serde_json::Value::Array(items) => items
+                    .into_iter()
+                    .map(|item| {
+                        vec![
+                            item.get("id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_owned(),
+                            item.get("content")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_owned(),
+                        ]
+                    })
+                    .collect::<Vec<_>>(),
+                serde_json::Value::Object(items) => items
+                    .into_iter()
+                    .map(|(key, value)| {
+                        vec![
+                            key,
+                            value
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| value.to_string()),
+                        ]
+                    })
+                    .collect(),
+                other => vec![vec![other.to_string(), String::new()]],
+            };
+            println!("{}", ui::table(&["Field", "Value"], &rows));
+        }
     }
     Ok(())
 }
@@ -644,29 +904,55 @@ async fn main() -> std::process::ExitCode {
 
 async fn run() -> Result<u8> {
     let cli = Cli::parse();
-    let mode = if cli.robot {
-        OutputMode::Robot
-    } else if cli.json {
-        OutputMode::Json
-    } else {
-        cli.format
-            .as_deref()
-            .map_or_else(
-                || OutputMode::for_stdout(std::iter::empty::<&str>()),
-                |f| OutputMode::resolve(["--format", f], io::stdout().is_terminal()),
-            )
-            .map_err(anyhow::Error::msg)?
-    };
-    let result = match cli.command {
+    let mode = cli.output.resolve();
+    match execute(cli.command, mode).await {
+        Ok(code) => Ok(code),
+        Err(error) => {
+            let message = format!("{error:#}");
+            if mode == OutputMode::Human {
+                eprintln!("{message}");
+            } else {
+                println!(
+                    "{}",
+                    Envelope::<serde_json::Value>::failure("error", message).serialize(mode)?
+                );
+            }
+            Ok(ExitCode::General as u8)
+        }
+    }
+}
+
+async fn execute(command: Command, mode: OutputMode) -> Result<u8> {
+    let result = match command {
         Command::Init => initialize().await?,
-        Command::Index { paths } => index(&paths).await?,
+        Command::Index { paths } => index(&paths, false).await?,
         Command::Search {
             query,
             mode,
             k,
             limit,
-        } => serde_json::to_value(search(&query, mode, k, limit).await?)?,
-        Command::Get { id } => match get(&id).await? {
+            min_score,
+            explain,
+            full,
+        } => {
+            let mut hits = search(&query, mode, k, usize::MAX).await?;
+            hits.retain(|hit| hit.score >= min_score);
+            hits.truncate(limit);
+            if !full {
+                for hit in &mut hits {
+                    hit.content = snippet(&hit.content, &query);
+                }
+            }
+            let mut value = serde_json::to_value(hits)?;
+            if explain && let Some(items) = value.as_array_mut() {
+                for item in items {
+                    item["explanation"] =
+                        serde_json::json!({"mode": format!("{mode:?}"), "score": item["score"]});
+                }
+            }
+            value
+        }
+        Command::Get { id, full: _ } => match get_range(&id).await? {
             Some(doc) => serde_json::to_value(doc)?,
             None => {
                 let message = format!("document not found: {id}");
@@ -683,6 +969,17 @@ async fn run() -> Result<u8> {
                 return Ok(ExitCode::NotFound as u8);
             }
         },
+        Command::Ls => serde_json::to_value(read_stored_documents()?)?,
+        Command::MultiGet { ids } => {
+            let mut docs = Vec::new();
+            for id in ids {
+                if let Some(doc) = get_range(&id).await? {
+                    docs.push(doc);
+                }
+            }
+            serde_json::to_value(docs)?
+        }
+        Command::Cleanup => index(&[], true).await?,
         Command::Status => status().await?,
         Command::Doctor => {
             let root = store_root().join(".truffle");
