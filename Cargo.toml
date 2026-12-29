@@ -12,7 +12,7 @@ path = "src/main.rs"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 fastembed = { version = "5.8", optional = true }
-rhizome = { git = "https://github.com/RogerNavelsaker/rhizome.git", rev = "bb0cc212a04e27f13bac93067c8c5789344ffbd4" }
+rhizome = { git = "https://github.com/RogerNavelsaker/rhizome.git", rev = "92a17b9c17bdac386678ccdf46e67a10b146d3c8" }
 turso = "=0.9.0-pre.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
