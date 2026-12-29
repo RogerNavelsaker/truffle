@@ -27,7 +27,7 @@ fn json(output: &Output) -> Value {
 
 fn initialized() -> TempDir {
     let root = tempfile::tempdir().unwrap();
-    let output = run(root.path(), &["--json", "init"]);
+    let output = run(root.path(), &["--format", "json", "init"]);
     assert_eq!(json(&output)["data"]["initialized"], true);
     root
 }
@@ -42,7 +42,7 @@ fn fixture(root: &Path) -> String {
 fn init_creates_database_and_gitignore_entry() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join(".gitignore"), "target/\n").unwrap();
-    let output = run(root.path(), &["--json", "init"]);
+    let output = run(root.path(), &["--format", "json", "init"]);
     let data = json(&output)["data"].clone();
     assert_eq!(data["initialized"], true);
     assert!(root.path().join(".truffle/index.db").exists());
@@ -54,12 +54,12 @@ fn init_creates_database_and_gitignore_entry() {
 fn index_then_lexical_search_and_get_return_documents() {
     let root = initialized();
     let source = fixture(root.path());
-    let indexed = json(&run(root.path(), &["--json", "index", &source]));
+    let indexed = json(&run(root.path(), &["--format", "json", "index", &source]));
     assert_eq!(indexed["data"]["indexed"], 1);
 
     let results = json(&run(
         root.path(),
-        &["--json", "search", "sapphire", "--mode", "lexical"],
+        &["--format", "json", "search", "sapphire", "--mode", "lexical"],
     ));
     assert_eq!(results["data"].as_array().unwrap().len(), 1);
     let id = results["data"][0]["id"].as_str().unwrap();
@@ -70,7 +70,7 @@ fn index_then_lexical_search_and_get_return_documents() {
             .contains("sapphire")
     );
 
-    let document = json(&run(root.path(), &["--json", "get", id]));
+    let document = json(&run(root.path(), &["--format", "json", "get", id]));
     assert_eq!(document["data"]["id"], id);
     assert!(
         document["data"]["content"]
@@ -111,18 +111,18 @@ fn incompatible_vectors_fall_back_to_lexical_with_reason() {
         )
         .unwrap();
         assert!(
-            run(root.path(), &["--json", "index", &source])
+            run(root.path(), &["--format", "json", "index", &source])
                 .status
                 .success()
         );
         let lexical = json(&run(
             root.path(),
-            &["--json", "search", "sapphire", "--mode", "lexical"],
+            &["--format", "json", "search", "sapphire", "--mode", "lexical"],
         ));
         for mode in ["hybrid", "semantic"] {
             let mut result = json(&run(
                 root.path(),
-                &["--json", "search", "sapphire", "--mode", mode, "--explain"],
+                &["--format", "json", "search", "sapphire", "--mode", mode, "--explain"],
             ));
             let hits = result["data"].as_array_mut().unwrap();
             assert_eq!(hits.len(), 1);
@@ -142,18 +142,18 @@ fn incompatible_vectors_fall_back_to_lexical_with_reason() {
 fn semantic_assets_missing_falls_back_to_lexical() {
     let root = initialized();
     let source = fixture(root.path());
-    run(root.path(), &["--json", "index", &source]);
+    run(root.path(), &["--format", "json", "index", &source]);
     let lexical = json(&run(
         root.path(),
-        &["--json", "search", "sapphire", "--mode", "lexical"],
+        &["--format", "json", "search", "sapphire", "--mode", "lexical"],
     ));
     let hybrid = json(&run(
         root.path(),
-        &["--json", "search", "sapphire", "--mode", "hybrid"],
+        &["--format", "json", "search", "sapphire", "--mode", "hybrid"],
     ));
     let semantic = json(&run(
         root.path(),
-        &["--json", "search", "sapphire", "--mode", "semantic"],
+        &["--format", "json", "search", "sapphire", "--mode", "semantic"],
     ));
     assert_eq!(hybrid["data"], lexical["data"]);
     assert_eq!(semantic["data"], lexical["data"]);
@@ -164,7 +164,7 @@ fn robot_and_json_flags_emit_success_envelopes() {
     let root = tempfile::tempdir().unwrap();
     let robot = json(&run(root.path(), &["--robot", "init"]));
     assert_eq!(robot["ok"], true);
-    let status = json(&run(root.path(), &["--json", "status"]));
+    let status = json(&run(root.path(), &["--format", "json", "status"]));
     assert_eq!(status["data"]["documents"], 0);
 }
 
@@ -181,7 +181,7 @@ fn toon_format_emits_toon_envelope() {
 #[test]
 fn doctor_and_completions_are_wired() {
     let root = initialized();
-    let doctor = json(&run(root.path(), &["--json", "doctor"]));
+    let doctor = json(&run(root.path(), &["--format", "json", "doctor"]));
     assert_eq!(doctor["data"]["store_root_exists"], true);
     assert_eq!(doctor["data"]["lock_writable"], true);
     let completions = run(root.path(), &["completions", "bash"]);
@@ -193,20 +193,20 @@ fn doctor_and_completions_are_wired() {
 fn indexing_uses_rebuild_if_changed_for_unchanged_sources() {
     let root = initialized();
     let source = fixture(root.path());
-    let first = json(&run(root.path(), &["--json", "index", &source]));
-    let second = json(&run(root.path(), &["--json", "index", &source]));
+    let first = json(&run(root.path(), &["--format", "json", "index", &source]));
+    let second = json(&run(root.path(), &["--format", "json", "index", &source]));
     assert_eq!(first["data"]["rebuilt"], true);
     assert_eq!(second["data"]["rebuilt"], false);
 
     fs::write(&source, "changed contents").unwrap();
-    let changed = json(&run(root.path(), &["--json", "index", &source]));
+    let changed = json(&run(root.path(), &["--format", "json", "index", &source]));
     assert_eq!(changed["data"]["rebuilt"], true);
 }
 
 #[test]
 fn get_missing_document_returns_not_found_exit_code() {
     let root = initialized();
-    let output = run(root.path(), &["--json", "get", "missing"]);
+    let output = run(root.path(), &["--format", "json", "get", "missing"]);
     assert_eq!(output.status.code(), Some(3));
     let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(envelope["error"]["code"], "not_found");
@@ -225,7 +225,7 @@ fn indexing_recovers_from_a_corrupt_index_database() {
     let output = run(
         root.path(),
         &[
-            "--json",
+            "--format", "json",
             "index",
             root.path().join("notes.md").to_str().unwrap(),
         ],
@@ -234,7 +234,7 @@ fn indexing_recovers_from_a_corrupt_index_database() {
     assert_eq!(
         json(&run(
             root.path(),
-            &["--json", "search", "recoverable", "--mode", "lexical"]
+            &["--format", "json", "search", "recoverable", "--mode", "lexical"]
         ))["data"]
             .as_array()
             .unwrap()
@@ -256,7 +256,7 @@ fn indexing_waits_for_the_store_write_lock() {
     .unwrap();
     let root_path = root.path().to_path_buf();
     let source_path = source.to_string_lossy().to_string();
-    let child = thread::spawn(move || run(&root_path, &["--json", "index", &source_path]));
+    let child = thread::spawn(move || run(&root_path, &["--format", "json", "index", &source_path]));
     thread::sleep(Duration::from_millis(150));
     drop(lock);
     assert_eq!(json(&child.join().unwrap())["data"]["indexed"], 1);
@@ -274,7 +274,7 @@ fn search_discovers_documents_from_sibling_suite_stores() {
     .unwrap();
     let results = json(&run(
         root.path(),
-        &["--json", "search", "seedling", "--mode", "lexical"],
+        &["--format", "json", "search", "seedling", "--mode", "lexical"],
     ));
     assert_eq!(results["data"][0]["id"], "seed-doc");
 }
@@ -311,7 +311,7 @@ fn human_output_ranges_and_query_operators() {
     json(&run(root.path(), &["index", id]));
     let output = run(
         root.path(),
-        &["--format", "human", "search", "blue", "--mode", "lexical"],
+        &["--format", "table", "search", "blue", "--mode", "lexical"],
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("blue moon"));
     let range = json(&run(root.path(), &["get", &format!("{id}:2:1")]));
@@ -370,7 +370,7 @@ fn long_document_search_snippet_identifies_matching_line() {
 #[test]
 fn command_errors_use_machine_envelopes() {
     let root = tempfile::tempdir().unwrap();
-    let output = run(root.path(), &["--json", "status"]);
+    let output = run(root.path(), &["--format", "json", "status"]);
     assert!(!output.status.success());
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["ok"], false);
@@ -427,7 +427,7 @@ fn eval_and_capabilities_report_machine_readable_results() {
     .unwrap();
     let eval = json(&run(
         root.path(),
-        &["eval", qrels.to_str().unwrap(), "--json"],
+        &["eval", qrels.to_str().unwrap(), "--format", "json"],
     ));
     assert_eq!(eval["data"]["modes"]["lexical"]["recall@5"], 0.5);
     assert_eq!(eval["data"]["modes"]["hybrid"]["mrr"], 1.0);
@@ -435,7 +435,7 @@ fn eval_and_capabilities_report_machine_readable_results() {
         eval["data"]["modes"]["hybrid"]["semantic_fallback_queries"],
         1
     );
-    let caps = json(&run(root.path(), &["capabilities", "--json"]));
+    let caps = json(&run(root.path(), &["capabilities", "--format", "json"]));
     assert!(
         caps["data"]["commands"]
             .as_array()
@@ -444,7 +444,7 @@ fn eval_and_capabilities_report_machine_readable_results() {
             .any(|c| c["name"] == "eval")
     );
     assert_eq!(
-        json(&run(root.path(), &["doctor", "--json"]))["data"]["store_root_exists"],
+        json(&run(root.path(), &["doctor", "--format", "json"]))["data"]["store_root_exists"],
         true
     );
 }
