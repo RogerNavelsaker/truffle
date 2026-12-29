@@ -860,7 +860,7 @@ fn read_stored_documents() -> Result<Vec<Document>> {
 }
 
 fn cli_command() -> clap::Command {
-    ["json", "robot", "format", "quiet"]
+    ["robot", "format", "quiet"]
         .into_iter()
         .fold(Cli::command(), |cmd, name| {
             cmd.mut_arg(name, |arg| arg.global(true))
@@ -1053,6 +1053,57 @@ async fn status() -> Result<serde_json::Value> {
     Ok(serde_json::json!({"initialized": true, "documents": count, "database": db_path()}))
 }
 
+fn format_capabilities(mode: OutputMode) -> Result<String> {
+    let caps = capabilities();
+    if mode != OutputMode::Human {
+        return Ok(Envelope::success(caps).serialize(mode)?);
+    }
+    let rows = caps["commands"]
+        .as_array()
+        .map(|commands| {
+            commands
+                .iter()
+                .map(|cmd| {
+                    let name = cmd["name"].as_str().unwrap_or("").to_owned();
+                    let args = cmd["arguments"].as_array().into_iter().flatten();
+                    let mut all_args = Vec::new();
+                    let mut required_args = Vec::new();
+                    for arg in args {
+                        let label = arg["long"]
+                            .as_str()
+                            .map(|l| format!("--{l}"))
+                            .unwrap_or_else(|| arg["name"].as_str().unwrap_or("").to_owned());
+                        if arg["required"].as_bool() == Some(true) {
+                            required_args.push(label.clone());
+                        }
+                        all_args.push(label);
+                    }
+                    vec![
+                        name,
+                        if all_args.is_empty() {
+                            "-".to_owned()
+                        } else {
+                            all_args.join(", ")
+                        },
+                        if required_args.is_empty() {
+                            "-".to_owned()
+                        } else {
+                            required_args.join(", ")
+                        },
+                    ]
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let table = ui::table(&["Command", "Arguments", "Required"], &rows);
+    let schema_version = &caps["schema_version"];
+    let output = caps["output"].as_str().unwrap_or("");
+    let qrels_format = caps["qrels"]["format"].as_str().unwrap_or("");
+    Ok(format!(
+        "{table}\nschema_version: {schema_version}\noutput: {output}\nqrels: {qrels_format} (query, relevant_ids)"
+    ))
+}
+
 fn emit(mode: OutputMode, data: serde_json::Value) -> Result<()> {
     match mode {
         OutputMode::Json | OutputMode::Robot | OutputMode::Toon => {
@@ -1162,14 +1213,7 @@ async fn execute(command: Command, mode: OutputMode) -> Result<u8> {
         }
         Command::Eval { qrels } => evaluate(&qrels).await?,
         Command::Capabilities => {
-            emit(
-                if mode == OutputMode::Human {
-                    OutputMode::Json
-                } else {
-                    mode
-                },
-                capabilities(),
-            )?;
+            println!("{}", format_capabilities(mode)?);
             return Ok(ExitCode::Success as u8);
         }
         Command::Get { id, full: _ } => match get_range(&id).await? {
@@ -1310,5 +1354,37 @@ mod tests {
         .unwrap();
         assert_eq!(read_documents(&dir).unwrap().len(), 2);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn capabilities_human_renders_table_not_json_envelope() {
+        let rendered = format_capabilities(OutputMode::Human).unwrap();
+        assert!(!rendered.trim_start().starts_with('{'));
+        assert!(rendered.contains("Command"));
+        assert!(rendered.contains("Arguments"));
+        assert!(rendered.contains("Required"));
+        assert!(rendered.contains("search"));
+        assert!(rendered.contains("capabilities"));
+        assert!(rendered.contains("schema_version: 1"));
+        assert!(rendered.contains("output: rhizome envelope"));
+        assert!(rendered.contains("qrels: jsonl (query, relevant_ids)"));
+    }
+
+    #[test]
+    fn capabilities_json_and_toon_emit_envelope() {
+        let json_out = format_capabilities(OutputMode::Json).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["data"]["schema_version"], 1);
+
+        let toon_out = format_capabilities(OutputMode::Toon).unwrap();
+        assert!(toon_out.starts_with("ok: true\n"));
+        assert!(toon_out.contains("schema_version: 1"));
+    }
+
+    #[test]
+    fn table_format_resolves_to_human() {
+        let mode = OutputMode::resolve(["--format", "table"], false).unwrap();
+        assert_eq!(mode, OutputMode::Human);
     }
 }
