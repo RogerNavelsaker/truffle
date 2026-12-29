@@ -81,21 +81,61 @@ fn index_then_lexical_search_and_get_return_documents() {
 }
 
 #[test]
-fn vector_embeddings_are_loaded_and_semantic_search_uses_them() {
-    let root = initialized();
-    let source = fixture(root.path());
-    fs::write(
-        root.path().join(".truffle/embeddings.jsonl"),
-        format!("{{\"id\":{source:?},\"embedding\":[1.0]}}\n"),
-    )
-    .unwrap();
-    run(root.path(), &["--json", "index", &source]);
-    let semantic = json(&run(
-        root.path(),
-        &["--json", "search", "unrelated", "--mode", "semantic"],
-    ));
-    assert_eq!(semantic["data"].as_array().unwrap().len(), 1);
-    assert_eq!(semantic["data"][0]["id"], source);
+fn incompatible_vectors_fall_back_to_lexical_with_reason() {
+    for (model, dimension, vector, reason) in [
+        (
+            "fastembed:AllMiniLML6V2",
+            384,
+            vec![1.0; 383],
+            "dimension mismatch",
+        ),
+        (
+            "other-model",
+            384,
+            vec![1.0; 384],
+            "model is missing or incompatible",
+        ),
+        (
+            "fastembed:AllMiniLML6V2",
+            384,
+            vec![1.0; 384],
+            "compatible query encoder unavailable",
+        ),
+    ] {
+        let root = initialized();
+        let source = fixture(root.path());
+        let record = serde_json::json!({"id": source, "model": model, "dimension": dimension, "embedding": vector});
+        fs::write(
+            root.path().join(".truffle/embeddings.jsonl"),
+            format!("{record}\n"),
+        )
+        .unwrap();
+        assert!(
+            run(root.path(), &["--json", "index", &source])
+                .status
+                .success()
+        );
+        let lexical = json(&run(
+            root.path(),
+            &["--json", "search", "sapphire", "--mode", "lexical"],
+        ));
+        for mode in ["hybrid", "semantic"] {
+            let mut result = json(&run(
+                root.path(),
+                &["--json", "search", "sapphire", "--mode", mode, "--explain"],
+            ));
+            let hits = result["data"].as_array_mut().unwrap();
+            assert_eq!(hits.len(), 1);
+            assert!(
+                hits[0]["explanation"]["semantic_disabled_reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains(reason)
+            );
+            hits[0].as_object_mut().unwrap().remove("explanation");
+            assert_eq!(result["data"], lexical["data"]);
+        }
+    }
 }
 
 #[test]

@@ -18,6 +18,8 @@ use turso::{Builder, Database};
 
 const DEFAULT_K: usize = 60;
 const SCHEMA_VERSION: u32 = 1;
+const EMBEDDING_MODEL: &str = "fastembed:AllMiniLML6V2";
+const EMBEDDING_DIMENSION: usize = 384;
 
 fn tokens(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
@@ -219,21 +221,6 @@ fn cosine_similarity(left: &[f32], right: &[f32]) -> f64 {
     } else {
         dot / (left_norm.sqrt() * right_norm.sqrt())
     }
-}
-
-fn text_vector_sized(text: &str, dimensions: usize) -> Vec<f32> {
-    if dimensions == 0 {
-        return Vec::new();
-    }
-    let mut vector = vec![0.0f32; dimensions];
-    for term in text.to_lowercase().split_whitespace() {
-        let hash = term.bytes().fold(2166136261u32, |hash, byte| {
-            (hash ^ u32::from(byte)).wrapping_mul(16777619)
-        });
-        let index = (hash as usize) % vector.len();
-        vector[index] += 1.0;
-    }
-    vector
 }
 
 fn store_root() -> PathBuf {
@@ -492,7 +479,12 @@ async fn index(paths: &[PathBuf], cleanup: bool) -> Result<serde_json::Value> {
     )
 }
 
-async fn search(query: &str, mode: Mode, k: usize, limit: usize) -> Result<Vec<Hit>> {
+async fn search(
+    query: &str,
+    mode: Mode,
+    k: usize,
+    limit: usize,
+) -> Result<(Vec<Hit>, Option<String>)> {
     let db = open_db().await?;
     let conn = db.connect()?;
     let mut rows = conn
@@ -560,7 +552,17 @@ async fn search(query: &str, mode: Mode, k: usize, limit: usize) -> Result<Vec<H
         .iter()
         .map(|(doc, _)| doc.id.clone())
         .collect::<Vec<_>>();
-    let semantic_scores = semantic_scores(query).await.unwrap_or_default();
+    let (semantic_scores, semantic_reason) = if mode == Mode::Lexical {
+        (HashMap::new(), None)
+    } else {
+        match semantic_scores(query).await {
+            Ok(result) => result,
+            Err(error) => (
+                HashMap::new(),
+                Some(format!("semantic vectors unavailable: {error}")),
+            ),
+        }
+    };
     let mut semantic_ids = semantic_scores.keys().cloned().collect::<Vec<_>>();
     semantic_ids.sort_by(|a, b| {
         semantic_scores[b]
@@ -617,7 +619,7 @@ async fn search(query: &str, mode: Mode, k: usize, limit: usize) -> Result<Vec<H
         .collect::<Vec<_>>();
     sort_hits_by_score(&mut hits);
     hits.truncate(limit);
-    Ok(hits)
+    Ok((hits, semantic_reason))
 }
 
 fn sort_hits_by_score(hits: &mut [Hit]) {
@@ -628,9 +630,22 @@ async fn ensure_vector_table() -> Result<()> {
     let db = open_db().await?;
     let conn = db.connect()?;
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS embeddings (id TEXT PRIMARY KEY, vector BLOB NOT NULL)",
-    )
-    .await?;
+        "CREATE TABLE IF NOT EXISTS embeddings (id TEXT PRIMARY KEY, vector BLOB NOT NULL, model TEXT, dimension INTEGER)",
+    ).await?;
+    let mut columns = conn.query("PRAGMA table_info(embeddings)", ()).await?;
+    let mut names = Vec::new();
+    while let Some(row) = columns.next().await? {
+        names.push(row.get::<String>(1)?);
+    }
+    drop(columns);
+    if !names.iter().any(|name| name == "model") {
+        conn.execute("ALTER TABLE embeddings ADD COLUMN model TEXT", ())
+            .await?;
+    }
+    if !names.iter().any(|name| name == "dimension") {
+        conn.execute("ALTER TABLE embeddings ADD COLUMN dimension INTEGER", ())
+            .await?;
+    }
     Ok(())
 }
 
@@ -661,42 +676,83 @@ async fn import_vectors() -> Result<()> {
             continue;
         }
         conn.execute(
-            "INSERT OR REPLACE INTO embeddings (id,vector) VALUES (?,?)",
-            (id, encode_vector(&vector)),
+            "INSERT OR REPLACE INTO embeddings (id,vector,model,dimension) VALUES (?,?,?,?)",
+            (
+                id,
+                encode_vector(&vector),
+                value.get("model").and_then(|v| v.as_str()).unwrap_or(""),
+                value.get("dimension").and_then(|v| v.as_i64()).unwrap_or(0),
+            ),
         )
         .await?;
     }
     Ok(())
 }
 
-async fn semantic_scores(query: &str) -> Result<HashMap<String, f64>> {
+async fn semantic_scores(query: &str) -> Result<(HashMap<String, f64>, Option<String>)> {
+    ensure_vector_table().await?;
     let db = open_db().await?;
     let conn = db.connect()?;
-    let mut rows = conn.query("SELECT id,vector FROM embeddings", ()).await?;
-    #[cfg(feature = "fastembed")]
-    let learned_query = learned_embedding(query);
-    #[cfg(not(feature = "fastembed"))]
-    let learned_query: Option<Vec<f32>> = None;
-    let mut scored = Vec::new();
+    let mut rows = conn
+        .query("SELECT id,vector,model,dimension FROM embeddings", ())
+        .await?;
+    let mut vectors = Vec::new();
     while let Some(row) = rows.next().await? {
         let id: String = row.get(0)?;
         let turso::Value::Blob(bytes) = row.get_value(1)? else {
-            continue;
+            return Ok((HashMap::new(), Some("invalid stored vector".into())));
         };
-        if let Some(vector) = decode_vector(&bytes) {
-            let query_vector = learned_query
-                .as_ref()
-                .filter(|query_vector| query_vector.len() == vector.len())
-                .cloned()
-                .unwrap_or_else(|| text_vector_sized(query, vector.len()));
-            scored.push((id, cosine_similarity(&query_vector, &vector)));
+        let model = row.get::<String>(2).unwrap_or_default();
+        let dimension = row.get::<i64>(3).unwrap_or_default();
+        let Some(vector) = decode_vector(&bytes) else {
+            return Ok((HashMap::new(), Some("invalid stored vector".into())));
+        };
+        if model != EMBEDDING_MODEL {
+            return Ok((
+                HashMap::new(),
+                Some("stored vector model is missing or incompatible".into()),
+            ));
         }
+        if dimension != EMBEDDING_DIMENSION as i64 || vector.len() != EMBEDDING_DIMENSION {
+            return Ok((
+                HashMap::new(),
+                Some("stored vector dimension mismatch".into()),
+            ));
+        }
+        vectors.push((id, vector));
     }
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    Ok(scored
-        .into_iter()
-        .filter(|(_, score)| *score > 0.0)
-        .collect())
+    if vectors.is_empty() {
+        return Ok((HashMap::new(), Some("no stored vectors".into())));
+    }
+    #[cfg(feature = "fastembed")]
+    let learned_query = learned_embedding(query);
+    #[cfg(not(feature = "fastembed"))]
+    let learned_query: Option<Vec<f32>> = {
+        let _ = query;
+        None
+    };
+    let Some(query_vector) = learned_query else {
+        return Ok((
+            HashMap::new(),
+            Some("compatible query encoder unavailable".into()),
+        ));
+    };
+    if query_vector.len() != EMBEDDING_DIMENSION {
+        return Ok((
+            HashMap::new(),
+            Some("query encoder dimension mismatch".into()),
+        ));
+    }
+    Ok((
+        vectors
+            .into_iter()
+            .filter_map(|(id, vector)| {
+                let score = cosine_similarity(&query_vector, &vector);
+                (score > 0.0).then_some((id, score))
+            })
+            .collect(),
+        None,
+    ))
 }
 
 #[cfg(feature = "fastembed")]
@@ -742,7 +798,7 @@ fn write_learned_vectors(documents: &[Document]) -> Result<()> {
     let values = documents
         .iter()
         .zip(vectors)
-        .map(|(document, embedding)| serde_json::json!({"id": document.id, "embedding": embedding}))
+        .map(|(document, embedding)| serde_json::json!({"id": document.id, "model": EMBEDDING_MODEL, "dimension": embedding.len(), "embedding": embedding}))
         .collect::<Vec<_>>();
     rhizome::jsonl::atomic_write_jsonl(store_path("embeddings.jsonl"), &values)?;
     Ok(())
@@ -935,7 +991,7 @@ async fn execute(command: Command, mode: OutputMode) -> Result<u8> {
             explain,
             full,
         } => {
-            let mut hits = search(&query, mode, k, usize::MAX).await?;
+            let (mut hits, semantic_reason) = search(&query, mode, k, usize::MAX).await?;
             hits.retain(|hit| hit.score >= min_score);
             hits.truncate(limit);
             if !full {
@@ -946,8 +1002,7 @@ async fn execute(command: Command, mode: OutputMode) -> Result<u8> {
             let mut value = serde_json::to_value(hits)?;
             if explain && let Some(items) = value.as_array_mut() {
                 for item in items {
-                    item["explanation"] =
-                        serde_json::json!({"mode": format!("{mode:?}"), "score": item["score"]});
+                    item["explanation"] = serde_json::json!({"mode": format!("{mode:?}"), "score": item["score"], "semantic_disabled_reason": semantic_reason});
                 }
             }
             value
