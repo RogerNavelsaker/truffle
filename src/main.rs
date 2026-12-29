@@ -1055,7 +1055,7 @@ async fn status() -> Result<serde_json::Value> {
 
 fn format_capabilities(mode: OutputMode) -> Result<String> {
     let caps = capabilities();
-    if mode != OutputMode::Human {
+    if mode != OutputMode::Table {
         return Ok(Envelope::success(caps).serialize(mode)?);
     }
     let rows = caps["commands"]
@@ -1109,7 +1109,7 @@ fn emit(mode: OutputMode, data: serde_json::Value) -> Result<()> {
         OutputMode::Json | OutputMode::Robot | OutputMode::Toon => {
             println!("{}", Envelope::success(data).serialize(mode)?)
         }
-        OutputMode::Human => {
+        OutputMode::Table => {
             let rows = match data {
                 serde_json::Value::Array(items) => items
                     .into_iter()
@@ -1165,7 +1165,7 @@ async fn run() -> Result<u8> {
         Ok(code) => Ok(code),
         Err(error) => {
             let message = format!("{error:#}");
-            if mode == OutputMode::Human {
+            if mode == OutputMode::Table {
                 eprintln!("{message}");
             } else {
                 println!(
@@ -1228,7 +1228,7 @@ async fn execute(command: Command, mode: OutputMode) -> Result<u8> {
                                 .serialize(mode)?
                         );
                     }
-                    OutputMode::Human => eprintln!("{message}"),
+                    OutputMode::Table => eprintln!("{message}"),
                 }
                 return Ok(ExitCode::NotFound as u8);
             }
@@ -1358,7 +1358,7 @@ mod tests {
 
     #[test]
     fn capabilities_human_renders_table_not_json_envelope() {
-        let rendered = format_capabilities(OutputMode::Human).unwrap();
+        let rendered = format_capabilities(OutputMode::Table).unwrap();
         assert!(!rendered.trim_start().starts_with('{'));
         assert!(rendered.contains("Command"));
         assert!(rendered.contains("Arguments"));
@@ -1385,6 +1385,6 @@ mod tests {
     #[test]
     fn table_format_resolves_to_human() {
         let mode = OutputMode::resolve(["--format", "table"], false).unwrap();
-        assert_eq!(mode, OutputMode::Human);
+        assert_eq!(mode, OutputMode::Table);
     }
 }
