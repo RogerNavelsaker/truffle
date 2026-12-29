@@ -3406,7 +3406,7 @@ checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
 [[package]]
 name = "rhizome"
 version = "0.1.0"
-source = "git+https://github.com/RogerNavelsaker/rhizome.git?rev=7138820de8864fd2167dfa93f02b7c29a05a9711#7138820de8864fd2167dfa93f02b7c29a05a9711"
+source = "git+https://github.com/RogerNavelsaker/rhizome.git?rev=68efe92ddbebd693e9bfc8bb31681f0771073264#68efe92ddbebd693e9bfc8bb31681f0771073264"
 dependencies = [
  "blake3",
  "clap",
@@ -3417,6 +3417,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
  "turso",
  "unicode-width 0.1.14",
 ]
