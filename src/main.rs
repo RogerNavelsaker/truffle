@@ -506,6 +506,15 @@ async fn search(query: &str, mode: Mode, k: usize, limit: usize) -> Result<Vec<H
             source: row.get(2)?,
         });
     }
+    let stored = read_stored_documents()?
+        .into_iter()
+        .map(|document| (document.id.clone(), document))
+        .collect::<HashMap<_, _>>();
+    for document in &mut documents {
+        if let Some(original) = stored.get(&document.id) {
+            *document = original.clone();
+        }
+    }
     for document in suite_documents() {
         if !documents.iter().any(|existing| existing.id == document.id) {
             documents.push(document);
@@ -541,7 +550,8 @@ async fn search(query: &str, mode: Mode, k: usize, limit: usize) -> Result<Vec<H
     let mut lexical = documents
         .iter()
         .zip(lexical_values)
-        .filter_map(|(doc, score)| (score > 0.0).then(|| (doc.clone(), score)))
+        .filter(|(_, score)| *score > 0.0)
+        .map(|(doc, score)| (doc.clone(), score))
         .collect::<Vec<_>>();
     lexical.sort_by(|(a, score_a), (b, score_b)| {
         score_b.total_cmp(score_a).then_with(|| a.id.cmp(&b.id))
@@ -792,16 +802,16 @@ async fn get_range(spec: &str) -> Result<Option<Document>> {
         bail!("line numbers start at 1");
     }
     let mut doc = get(id).await?;
-    if let Some(document) = &mut doc {
-        if from != 1 || count.is_some() {
-            document.content = document
-                .content
-                .lines()
-                .skip(from - 1)
-                .take(count.unwrap_or(usize::MAX))
-                .collect::<Vec<_>>()
-                .join("\n");
-        }
+    if let Some(document) = &mut doc
+        && (from != 1 || count.is_some())
+    {
+        document.content = document
+            .content
+            .lines()
+            .skip(from - 1)
+            .take(count.unwrap_or(usize::MAX))
+            .collect::<Vec<_>>()
+            .join("\n");
     }
     Ok(doc)
 }
@@ -814,16 +824,16 @@ async fn get(id: &str) -> Result<Option<Document>> {
         .await?;
     match rows.next().await? {
         Some(row) => {
-            let records = fs::read_to_string(store_path("documents.jsonl"))?;
-            let source = records
-                .lines()
-                .filter_map(|line| serde_json::from_str::<Document>(line).ok())
+            if let Some(document) = read_stored_documents()?
+                .into_iter()
                 .find(|doc| doc.id == id)
-                .map_or_else(String::new, |doc| doc.source);
+            {
+                return Ok(Some(document));
+            }
             Ok(Some(Document {
                 id: row.get(0)?,
                 content: row.get(1)?,
-                source,
+                source: row.get(2)?,
             }))
         }
         None => Ok(None),
@@ -934,11 +944,10 @@ async fn execute(command: Command, mode: OutputMode) -> Result<u8> {
                 }
             }
             let mut value = serde_json::to_value(hits)?;
-            if explain {
-                if let Some(items) = value.as_array_mut() {
-                    for item in items {
-                        item["explanation"] = serde_json::json!({"mode": format!("{mode:?}"), "score": item["score"]});
-                    }
+            if explain && let Some(items) = value.as_array_mut() {
+                for item in items {
+                    item["explanation"] =
+                        serde_json::json!({"mode": format!("{mode:?}"), "score": item["score"]});
                 }
             }
             value

@@ -311,7 +311,7 @@ fn long_document_search_snippet_identifies_matching_line() {
     let path = root.path().join("long.md");
     let mut content = (0..900).map(|_| "filler").collect::<Vec<_>>().join(" ");
     content.push_str("\nneedle on second line\nmore text");
-    fs::write(&path, content).unwrap();
+    fs::write(&path, &content).unwrap();
     json(&run(root.path(), &["index", path.to_str().unwrap()]));
     let hits = json(&run(
         root.path(),
@@ -323,6 +323,8 @@ fn long_document_search_snippet_identifies_matching_line() {
             .unwrap()
             .contains("2: needle")
     );
+    let document = json(&run(root.path(), &["get", path.to_str().unwrap()]));
+    assert_eq!(document["data"]["content"], content);
 }
 
 #[test]
