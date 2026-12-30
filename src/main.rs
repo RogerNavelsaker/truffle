@@ -372,6 +372,28 @@ async fn initialize() -> Result<serde_json::Value> {
     Ok(serde_json::json!({"initialized": true, "rebuilt": rebuilt, "database": db_path()}))
 }
 
+fn normalize_source_path(path: &Path) -> Result<String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let abs = fs::canonicalize(&abs).unwrap_or(abs);
+    let root = store_root();
+    let root = fs::canonicalize(&root).unwrap_or(root);
+    let rel = abs.strip_prefix(&root).unwrap_or(&abs);
+    Ok(rel.to_string_lossy().to_string())
+}
+
+fn resolve_source_path(source: &str) -> PathBuf {
+    let path = Path::new(source);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        store_root().join(path)
+    }
+}
+
 fn read_documents(path: &Path) -> Result<Vec<Document>> {
     if path.is_dir() {
         let mut files = fs::read_dir(path)?
@@ -380,7 +402,8 @@ fn read_documents(path: &Path) -> Result<Vec<Document>> {
         files.sort();
         let mut docs = Vec::new();
         for file in files {
-            if file.is_dir()
+            let is_symlink = fs::symlink_metadata(&file)?.file_type().is_symlink();
+            if (file.is_dir() && !is_symlink)
                 || matches!(
                     file.extension().and_then(|x| x.to_str()),
                     Some("md" | "markdown" | "jsonl")
@@ -391,7 +414,7 @@ fn read_documents(path: &Path) -> Result<Vec<Document>> {
         }
         return Ok(docs);
     }
-    let source = path.to_string_lossy().to_string();
+    let source = normalize_source_path(path)?;
     if path.extension().and_then(|x| x.to_str()) == Some("jsonl") {
         let mut reader = rhizome::jsonl::open_jsonl(path)?;
         let mut docs = Vec::new();
@@ -441,15 +464,17 @@ async fn index(paths: &[PathBuf], cleanup: bool) -> Result<serde_json::Value> {
     };
     let before = existing.len();
     if cleanup {
-        existing.retain(|doc| Path::new(&doc.source).exists());
+        existing.retain(|doc| resolve_source_path(&doc.source).exists());
     }
     let removed = before - existing.len();
     let mut total = 0;
     for path in paths {
         let docs = read_documents(path).with_context(|| format!("reading {}", path.display()))?;
-        let source = path.to_string_lossy().to_string();
+        let source = normalize_source_path(path)?;
+        let source_path = Path::new(&source);
         existing.retain(|doc| {
-            doc.source != source && !(path.is_dir() && Path::new(&doc.source).starts_with(path))
+            doc.source != source
+                && !(path.is_dir() && Path::new(&doc.source).starts_with(source_path))
         });
         total += docs.len();
         existing.extend(docs);
@@ -487,11 +512,11 @@ async fn index(paths: &[PathBuf], cleanup: bool) -> Result<serde_json::Value> {
         SCHEMA_VERSION,
     )
     .await?;
-    drop(_lock);
     #[cfg(feature = "fastembed")]
-    let _ = write_learned_vectors(&existing);
+    write_learned_vectors(&existing)?;
     ensure_vector_table().await?;
     import_vectors().await?;
+    drop(_lock);
     Ok(
         serde_json::json!({"indexed": total, "sources": paths.len(), "rebuilt": rebuilt, "removed": removed}),
     )
@@ -850,10 +875,8 @@ fn read_stored_documents() -> Result<Vec<Document>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
-    fs::read_to_string(path)?
-        .lines()
-        .map(|line| serde_json::from_str(line).map_err(Into::into))
-        .collect()
+    let (docs, _skipped) = rhizome::jsonl::read_jsonl_lenient::<Document>(&path)?;
+    Ok(docs)
 }
 
 fn cli_command() -> clap::Command {
@@ -931,11 +954,10 @@ async fn evaluate(path: &Path) -> Result<serde_json::Value> {
             .context("qrels requires relevant_ids array")?;
         let set = queries.entry(query.to_owned()).or_default();
         for id in ids {
-            set.insert(
-                id.as_str()
-                    .context("relevant_ids must contain strings")?
-                    .to_owned(),
-            );
+            let raw = id.as_str().context("relevant_ids must contain strings")?;
+            let normalized =
+                normalize_source_path(Path::new(raw)).unwrap_or_else(|_| raw.to_owned());
+            set.insert(normalized);
         }
     }
     if queries.is_empty() || queries.values().any(HashSet::is_empty) {
@@ -966,7 +988,7 @@ async fn evaluate(path: &Path) -> Result<serde_json::Value> {
 }
 
 fn format_capabilities(mode: OutputMode) -> Result<String> {
-    let mut caps = rhizome::capabilities::from_clap("truffle", &cli_command());
+    let mut caps = rhizome::capabilities::from_clap("truffle", &Cli::command());
     caps.extras = Some(serde_json::json!({
         "qrels": {
             "format": "jsonl",
@@ -986,15 +1008,18 @@ async fn get_range(spec: &str) -> Result<Option<Document>> {
     let mut parts = spec.rsplitn(3, ':');
     let last = parts.next().unwrap_or(spec);
     let (id, from, count) = if let Ok(number) = last.parse::<usize>() {
-        let prefix = parts.next().context("missing document id")?;
-        if let Ok(start) = prefix.parse::<usize>() {
-            (
-                parts.next().context("missing document id")?,
-                start,
-                Some(number),
-            )
-        } else {
-            (prefix, number, None)
+        match parts.next() {
+            Some(prefix) if !prefix.is_empty() => {
+                if let Ok(start) = prefix.parse::<usize>() {
+                    match parts.next() {
+                        Some(doc_id) if !doc_id.is_empty() => (doc_id, start, Some(number)),
+                        _ => (spec, 1, None),
+                    }
+                } else {
+                    (prefix, number, None)
+                }
+            }
+            _ => (spec, 1, None),
         }
     } else {
         (spec, 1, None)
@@ -1030,11 +1055,28 @@ async fn get(id: &str) -> Result<Option<Document>> {
     let mut rows = conn
         .query("SELECT id,content,source FROM records WHERE id = ?", [id])
         .await?;
-    match rows.next().await? {
+    let mut row = rows.next().await?;
+    let mut lookup_id = id.to_owned();
+    if row.is_none()
+        && let Ok(norm) = normalize_source_path(Path::new(id))
+        && norm != id
+    {
+        let mut norm_rows = conn
+            .query(
+                "SELECT id,content,source FROM records WHERE id = ?",
+                [norm.as_str()],
+            )
+            .await?;
+        if let Some(found) = norm_rows.next().await? {
+            row = Some(found);
+            lookup_id = norm;
+        }
+    }
+    match row {
         Some(row) => {
             if let Some(document) = read_stored_documents()?
                 .into_iter()
-                .find(|doc| doc.id == id)
+                .find(|doc| doc.id == lookup_id)
             {
                 return Ok(Some(document));
             }
@@ -1118,9 +1160,28 @@ async fn main() -> std::process::ExitCode {
 
 async fn run() -> Result<u8> {
     let matches = cli_command().get_matches();
-    let cli = Cli::from_arg_matches(&matches)?;
+    let quiet = matches.get_flag("quiet");
+    let mode = OutputMode::for_stdout(std::env::args_os().map(|a| a.to_string_lossy().into_owned()))
+        .unwrap_or(OutputMode::Table);
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let message = error.to_string();
+            if mode == OutputMode::Table {
+                eprintln!("{message}");
+            } else {
+                rhizome::output::emit_failure(
+                    mode,
+                    rhizome::output::ErrorCode::CommandFailed,
+                    message,
+                    quiet,
+                )?;
+            }
+            return Ok(ExitCode::General as u8);
+        }
+    };
     let mode = cli.output.resolve();
-    match execute(cli.command, mode).await {
+    match execute(cli.command, mode, cli.output.quiet).await {
         Ok(code) => Ok(code),
         Err(error) => {
             let message = format!("{error:#}");
@@ -1139,7 +1200,7 @@ async fn run() -> Result<u8> {
     }
 }
 
-async fn execute(command: Command, mode: OutputMode) -> Result<u8> {
+async fn execute(command: Command, mode: OutputMode, quiet: bool) -> Result<u8> {
     let result = match command {
         Command::Init => initialize().await?,
         Command::Index { paths } => index(&paths, false).await?,
@@ -1181,15 +1242,15 @@ async fn execute(command: Command, mode: OutputMode) -> Result<u8> {
             Some(doc) => serde_json::to_value(doc)?,
             None => {
                 let message = format!("document not found: {id}");
-                match mode {
-                    OutputMode::Json | OutputMode::Robot | OutputMode::Toon => {
-                        println!(
-                            "{}",
-                            Envelope::<serde_json::Value>::failure("not_found", &message)
-                                .serialize(mode)?
-                        );
-                    }
-                    OutputMode::Table => eprintln!("{message}"),
+                if mode == OutputMode::Table {
+                    eprintln!("{message}");
+                } else {
+                    rhizome::output::emit_failure(
+                        mode,
+                        rhizome::output::ErrorCode::NotFound,
+                        message,
+                        quiet,
+                    )?;
                 }
                 return Ok(ExitCode::NotFound as u8);
             }
