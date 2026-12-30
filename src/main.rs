@@ -350,7 +350,7 @@ async fn initialize() -> Result<serde_json::Value> {
         } else {
             "\n"
         };
-        fs::write(ignore, format!("{prior}{separator}{entry}\n"))?;
+        rhizome::jsonl::atomic_write(&ignore, format!("{prior}{separator}{entry}\n").as_bytes())?;
     }
     let _write_lock = FileLock::acquire(
         store.join("write.lock"),
@@ -434,13 +434,10 @@ async fn index(paths: &[PathBuf], cleanup: bool) -> Result<serde_json::Value> {
         Duration::from_secs(30),
     )?;
     let cold_path = store_path("documents.jsonl");
-    let mut existing = if cold_path.exists() {
-        fs::read_to_string(&cold_path)?
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Document>(line).ok())
-            .collect::<Vec<_>>()
+    let (mut existing, _skipped) = if cold_path.exists() {
+        rhizome::jsonl::read_jsonl_lenient::<Document>(&cold_path)?
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     let before = existing.len();
     if cleanup {
@@ -483,7 +480,6 @@ async fn index(paths: &[PathBuf], cleanup: bool) -> Result<serde_json::Value> {
     if !records_unchanged {
         rhizome::jsonl::atomic_write_jsonl(&records_path, &records)?;
     }
-    drop(_lock);
     let _ = remove_corrupt_database(&db_path()).await?;
     let (_, rebuilt) = rhizome::index::rebuild_if_changed_with_schema_version(
         db_path(),
@@ -491,6 +487,7 @@ async fn index(paths: &[PathBuf], cleanup: bool) -> Result<serde_json::Value> {
         SCHEMA_VERSION,
     )
     .await?;
+    drop(_lock);
     #[cfg(feature = "fastembed")]
     let _ = write_learned_vectors(&existing);
     ensure_vector_table().await?;
@@ -1052,12 +1049,16 @@ async fn get(id: &str) -> Result<Option<Document>> {
 }
 
 async fn status() -> Result<serde_json::Value> {
+    let path = db_path();
+    if !path.exists() {
+        return Ok(serde_json::json!({"initialized": false, "documents": 0, "database": path}));
+    }
     let db = open_db().await?;
     let conn = db.connect()?;
     let mut rows = conn.query("SELECT count(*) FROM records", ()).await?;
     let row = rows.next().await?.context("count query returned no row")?;
     let count: i64 = row.get(0)?;
-    Ok(serde_json::json!({"initialized": true, "documents": count, "database": db_path()}))
+    Ok(serde_json::json!({"initialized": true, "documents": count, "database": path}))
 }
 
 
@@ -1126,10 +1127,12 @@ async fn run() -> Result<u8> {
             if mode == OutputMode::Table {
                 eprintln!("{message}");
             } else {
-                println!(
-                    "{}",
-                    Envelope::<serde_json::Value>::failure("error", message).serialize(mode)?
-                );
+                rhizome::output::emit_failure(
+                    mode,
+                    rhizome::output::ErrorCode::CommandFailed,
+                    message,
+                    cli.output.quiet,
+                )?;
             }
             Ok(ExitCode::General as u8)
         }
@@ -1294,16 +1297,30 @@ mod tests {
 
     #[test]
     fn input_reader_accepts_markdown_and_jsonl() {
-        let dir = std::env::temp_dir().join(format!("truffle-input-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("a.md"), "hello markdown").unwrap();
+        let dir = tempfile::tempdir_in(".").unwrap();
+        fs::write(dir.path().join("a.md"), "hello markdown").unwrap();
         fs::write(
-            dir.join("b.jsonl"),
+            dir.path().join("b.jsonl"),
             "{\"id\":\"b\",\"content\":\"hello jsonl\"}\n",
         )
         .unwrap();
-        assert_eq!(read_documents(&dir).unwrap().len(), 2);
-        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(read_documents(dir.path()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn read_jsonl_lenient_skips_malformed_lines() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("documents.jsonl");
+        fs::write(
+            &path,
+            "{\"id\":\"a\",\"source\":\"a.md\",\"content\":\"hello\"}\n{not valid json}\n{\"id\":\"b\",\"source\":\"b.md\",\"content\":\"world\"}\n",
+        )
+        .unwrap();
+        let (docs, skipped) = rhizome::jsonl::read_jsonl_lenient::<Document>(&path).unwrap();
+        assert_eq!(docs.len(), 2);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(docs[0].id, "a");
+        assert_eq!(docs[1].id, "b");
     }
 
     #[test]
