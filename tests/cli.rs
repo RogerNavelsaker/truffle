@@ -453,3 +453,85 @@ fn eval_and_capabilities_report_machine_readable_results() {
         true
     );
 }
+
+#[test]
+fn cleanup_and_index_across_working_directories() {
+    let root = initialized();
+    let docs_dir = root.path().join("docs");
+    fs::create_dir(&docs_dir).unwrap();
+    let file = docs_dir.join("note.md");
+    fs::write(&file, "cross directory note").unwrap();
+
+    // Index using a relative path from root
+    json(&run(root.path(), &["index", "docs/note.md"]));
+
+    // Run cleanup from a different working directory (a subdirectory)
+    let sub = root.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let cleaned = json(&run(&sub, &["cleanup", "--format", "json"]));
+    assert_eq!(cleaned["data"]["removed"], 0);
+
+    // Document should still be present
+    let listed = json(&run(root.path(), &["ls", "--format", "json"]));
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn get_missing_numeric_id_and_quiet_flag() {
+    let root = initialized();
+    let output = run(root.path(), &["get", "123", "--format", "json"]);
+    assert_eq!(output.status.code(), Some(3));
+    let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["error"]["code"], "not_found");
+
+    let quiet_out = run(root.path(), &["get", "missing", "--format", "json", "--quiet"]);
+    assert_eq!(quiet_out.status.code(), Some(3));
+    assert!(quiet_out.stdout.is_empty());
+}
+
+#[test]
+fn blank_line_in_documents_jsonl_is_ignored() {
+    let root = initialized();
+    let source = fixture(root.path());
+    json(&run(root.path(), &["index", &source]));
+
+    let docs_path = root.path().join(".truffle").join("documents.jsonl");
+    let mut contents = fs::read_to_string(&docs_path).unwrap();
+    contents.push_str("\n   \n");
+    fs::write(&docs_path, contents).unwrap();
+
+    let listed = json(&run(root.path(), &["ls", "--format", "json"]));
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+
+    let hits = json(&run(
+        root.path(),
+        &["search", "sapphire", "--mode", "lexical", "--format", "json"],
+    ));
+    assert_eq!(hits["data"].as_array().unwrap().len(), 1);
+
+    let doc = json(&run(root.path(), &["get", &source, "--format", "json"]));
+    assert!(doc["data"]["content"].as_str().unwrap().contains("sapphire"));
+}
+
+#[test]
+fn capabilities_does_not_duplicate_global_flags_into_subcommands() {
+    let root = initialized();
+    let caps = json(&run(root.path(), &["capabilities", "--format", "json"]));
+    let commands = caps["data"]["commands"].as_array().unwrap();
+    for cmd in commands {
+        let Some(args) = cmd["args"].as_array() else {
+            continue;
+        };
+        let names: Vec<&str> = args
+            .iter()
+            .filter_map(|a| a["name"].as_str())
+            .collect();
+        assert!(
+            !names.contains(&"robot") && !names.contains(&"format") && !names.contains(&"quiet"),
+            "subcommand {} unexpectedly duplicated global flags: {:?}",
+            cmd["name"],
+            names
+        );
+    }
+}
