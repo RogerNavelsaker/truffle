@@ -370,7 +370,12 @@ fn long_document_search_snippet_identifies_matching_line() {
 #[test]
 fn command_errors_use_machine_envelopes() {
     let root = tempfile::tempdir().unwrap();
-    let output = run(root.path(), &["--format", "json", "status"]);
+    let status_out = json(&run(root.path(), &["--format", "json", "status"]));
+    assert_eq!(status_out["ok"], true);
+    assert_eq!(status_out["data"]["initialized"], false);
+    assert_eq!(status_out["data"]["documents"], 0);
+
+    let output = run(root.path(), &["--format", "json", "search", "anything"]);
     assert!(!output.status.success());
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["ok"], false);
