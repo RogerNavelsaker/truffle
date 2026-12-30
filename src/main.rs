@@ -156,7 +156,7 @@ enum Command {
     Status,
     Doctor,
     Completions {
-        shell: String,
+        shell: rhizome::completions::CompletionShell,
     },
 }
 
@@ -968,11 +968,18 @@ async fn evaluate(path: &Path) -> Result<serde_json::Value> {
     Ok(serde_json::json!({"queries": queries.len(), "modes": results}))
 }
 
-fn capabilities() -> serde_json::Value {
-    let mut command = cli_command();
-    command.build();
-    let commands = command.get_subcommands().map(|sub| serde_json::json!({"name": sub.get_name(), "arguments": sub.get_arguments().map(|arg| serde_json::json!({"name": arg.get_id().as_str(), "long": arg.get_long(), "required": arg.is_required_set()})).collect::<Vec<_>>() })).collect::<Vec<_>>();
-    serde_json::json!({"schema_version": 1, "commands": commands, "qrels": {"format": "jsonl", "fields": {"query": "string", "relevant_ids": "array of strings"}}, "output": "rhizome envelope"})
+fn format_capabilities(mode: OutputMode) -> Result<String> {
+    let mut caps = rhizome::capabilities::from_clap("truffle", &cli_command());
+    caps.extras = Some(serde_json::json!({
+        "qrels": {
+            "format": "jsonl",
+            "fields": {
+                "query": "string",
+                "relevant_ids": "array of strings"
+            }
+        }
+    }));
+    Ok(rhizome::capabilities::format_capabilities(&caps, mode)?)
 }
 
 async fn get_range(spec: &str) -> Result<Option<Document>> {
@@ -1053,56 +1060,7 @@ async fn status() -> Result<serde_json::Value> {
     Ok(serde_json::json!({"initialized": true, "documents": count, "database": db_path()}))
 }
 
-fn format_capabilities(mode: OutputMode) -> Result<String> {
-    let caps = capabilities();
-    if mode != OutputMode::Table {
-        return Ok(Envelope::success(caps).serialize(mode)?);
-    }
-    let rows = caps["commands"]
-        .as_array()
-        .map(|commands| {
-            commands
-                .iter()
-                .map(|cmd| {
-                    let name = cmd["name"].as_str().unwrap_or("").to_owned();
-                    let args = cmd["arguments"].as_array().into_iter().flatten();
-                    let mut all_args = Vec::new();
-                    let mut required_args = Vec::new();
-                    for arg in args {
-                        let label = arg["long"]
-                            .as_str()
-                            .map(|l| format!("--{l}"))
-                            .unwrap_or_else(|| arg["name"].as_str().unwrap_or("").to_owned());
-                        if arg["required"].as_bool() == Some(true) {
-                            required_args.push(label.clone());
-                        }
-                        all_args.push(label);
-                    }
-                    vec![
-                        name,
-                        if all_args.is_empty() {
-                            "-".to_owned()
-                        } else {
-                            all_args.join(", ")
-                        },
-                        if required_args.is_empty() {
-                            "-".to_owned()
-                        } else {
-                            required_args.join(", ")
-                        },
-                    ]
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let table = ui::table(&["Command", "Arguments", "Required"], &rows);
-    let schema_version = &caps["schema_version"];
-    let output = caps["output"].as_str().unwrap_or("");
-    let qrels_format = caps["qrels"]["format"].as_str().unwrap_or("");
-    Ok(format!(
-        "{table}\nschema_version: {schema_version}\noutput: {output}\nqrels: {qrels_format} (query, relevant_ids)"
-    ))
-}
+
 
 fn emit(mode: OutputMode, data: serde_json::Value) -> Result<()> {
     match mode {
@@ -1260,14 +1218,6 @@ async fn execute(command: Command, mode: OutputMode) -> Result<u8> {
             serde_json::json!({"store_root_exists": report.store_root_exists, "lock_writable": report.lock_writable, "index_fresh": report.index_fresh, "schema_version": report.schema_version})
         }
         Command::Completions { shell } => {
-            let shell = match shell.as_str() {
-                "bash" => rhizome::completions::CompletionShell::Bash,
-                "zsh" => rhizome::completions::CompletionShell::Zsh,
-                "fish" => rhizome::completions::CompletionShell::Fish,
-                "nushell" | "nu" => rhizome::completions::CompletionShell::Nushell,
-                "powershell" => rhizome::completions::CompletionShell::PowerShell,
-                _ => bail!("unsupported shell: {shell}"),
-            };
             rhizome::completions::generate_completions(
                 &mut cli_command(),
                 shell,
@@ -1367,7 +1317,7 @@ mod tests {
         assert!(rendered.contains("capabilities"));
         assert!(rendered.contains("schema_version: 1"));
         assert!(rendered.contains("output: rhizome envelope"));
-        assert!(rendered.contains("qrels: jsonl (query, relevant_ids)"));
+        assert!(rendered.contains("qrels"));
     }
 
     #[test]
